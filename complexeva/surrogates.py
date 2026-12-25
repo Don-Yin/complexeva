@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Literal, NamedTuple
 
 import numpy
+from numba import njit
 from numpy.typing import ArrayLike, NDArray
 
 from ._validation import MAX_SAFE_AMPLITUDE, MIN_SAFE_AMPLITUDE, as_signals, check_positive_int, float64_rows
@@ -78,17 +79,94 @@ def _phase_copies(
     return _restore_scale(copies, scale, "phase surrogate")
 
 
+@njit(cache=True)
+def _scale_phases_inplace(current: NDArray[numpy.complex128], target: NDArray[numpy.float64], dc: complex) -> None:
+    """Replace Fourier magnitudes in-place while keeping unit phases without trig or subnormal overflow."""
+    n_rows, n_bins = current.shape
+    for i in range(n_rows):
+        current[i, 0] = dc
+        for j in range(1, n_bins):
+            re = current[i, j].real
+            im = current[i, j].imag
+            norm2 = re * re + im * im
+            if 1e-290 < norm2 < 1e290:
+                inv_norm = target[j] / numpy.sqrt(norm2)
+                current[i, j] = complex(re * inv_norm, im * inv_norm)
+            else:
+                a_re = abs(re)
+                a_im = abs(im)
+                largest = max(a_re, a_im)
+                if largest == 0.0:
+                    current[i, j] = complex(target[j], 0.0)
+                else:
+                    sr = re / largest
+                    si = im / largest
+                    inv_norm = target[j] / numpy.hypot(sr, si)
+                    current[i, j] = complex(sr * inv_norm, si * inv_norm)
+
+
+@njit(cache=True)
+def _apply_order_and_compact(
+    order: NDArray[numpy.intp],
+    spectral: NDArray[numpy.float64],
+    sorted_amps: NDArray[numpy.float64],
+    active_buf: NDArray[numpy.float64],
+    final_out: NDArray[numpy.float64],
+    active_map: NDArray[numpy.int64],
+    n_active: int,
+    match_spectrum: bool,
+) -> int:
+    """Stabilize any ties in quicksort order, retire converged copies, and compact active copies in-place."""
+    n_samples = sorted_amps.size
+    new_active = 0
+    for k in range(n_active):
+        row_ord = order[k]
+        row_spec = spectral[k]
+        # Enforce exact stable order across any tied values in O(n_samples) time (zero work when distinct).
+        pos = 0
+        while pos < n_samples - 1:
+            if row_spec[row_ord[pos]] == row_spec[row_ord[pos + 1]]:
+                end = pos + 2
+                while end < n_samples and row_spec[row_ord[end]] == row_spec[row_ord[pos]]:
+                    end += 1
+                for p in range(pos + 1, end):
+                    key = row_ord[p]
+                    q = p - 1
+                    while q >= pos and row_ord[q] > key:
+                        row_ord[q + 1] = row_ord[q]
+                        q -= 1
+                    row_ord[q + 1] = key
+                pos = end
+            else:
+                pos += 1
+        changed = False
+        for j in range(n_samples):
+            if sorted_amps[j] != active_buf[k, row_ord[j]]:
+                changed = True
+                break
+        orig_row = active_map[k]
+        if not changed:
+            if match_spectrum:
+                for j in range(n_samples):
+                    final_out[orig_row, j] = row_spec[j]
+            else:
+                for j in range(n_samples):
+                    final_out[orig_row, j] = active_buf[k, j]
+        else:
+            for j in range(n_samples):
+                active_buf[new_active, row_ord[j]] = sorted_amps[j]
+            active_map[new_active] = orig_row
+            new_active += 1
+    return new_active
+
+
 def _spectral_project(
     copies: NDArray[numpy.float64], target: NDArray[numpy.float64], dc: complex, scale: float, size: int
 ) -> NDArray[numpy.float64]:
     """Replace Fourier magnitudes with target while keeping each copy's phases and the original DC bin."""
     current = numpy.fft.rfft(copies if scale == 1 else copies / scale)
-    magnitude = numpy.abs(current)
-    # Compute unit phases via angle rather than complex division, which overflows to inf+nanj on subnormals.
-    phase = numpy.where(magnitude != 0, numpy.exp(1j * numpy.angle(current)), 1.0 + 0j)
-    projected = target * phase
-    projected[:, 0] = dc
-    return numpy.fft.irfft(projected, n=size)
+    _scale_phases_inplace(current, target, dc)
+    return numpy.fft.irfft(current, n=size)
 
 
 def _iaaft_copies(
@@ -99,25 +177,28 @@ def _iaaft_copies(
     max_iter: int,
     match: Match = "amplitudes",
 ) -> NDArray[numpy.float64]:
-    """Alternate a Fourier-magnitude projection and an exact rank remapping."""
+    """Alternate a Fourier-magnitude projection and an exact rank remapping, retiring converged copies early."""
     reference = numpy.fft.rfft(row if scale == 1 else row / scale)
     target = numpy.abs(reference)
-    amplitudes = numpy.broadcast_to(numpy.sort(row), (n, row.size))
-    copies = rng.permuted(amplitudes, axis=-1)
-    updated = numpy.empty_like(copies)
+    sorted_amps = numpy.sort(row)
+    active_buf = rng.permuted(numpy.broadcast_to(sorted_amps, (n, row.size)), axis=-1)
+    final_out = numpy.empty_like(active_buf)
+    active_map = numpy.arange(n, dtype=numpy.int64)
+    match_spectrum = match == "spectrum"
+    n_active = n
     for _ in range(max_iter):
-        spectral = _spectral_project(copies, target, reference[0], scale, row.size)
-        order = spectral.argsort(axis=-1, kind="stable")
-        numpy.put_along_axis(updated, order, amplitudes, axis=-1)
-        if numpy.array_equal(updated, copies):
-            if match == "spectrum":
-                return _restore_scale(spectral, scale, "IAAFT surrogate")
-            return updated
-        copies, updated = updated, copies
-    if match == "spectrum":
-        spectral = _spectral_project(copies, target, reference[0], scale, row.size)
-        return _restore_scale(spectral, scale, "IAAFT surrogate")
-    return copies
+        spectral = _spectral_project(active_buf[:n_active], target, reference[0], scale, row.size)
+        order = spectral.argsort(axis=-1, kind="quicksort")
+        n_active = _apply_order_and_compact(
+            order, spectral, sorted_amps, active_buf, final_out, active_map, n_active, match_spectrum
+        )
+        if n_active == 0:
+            return _restore_scale(final_out, scale, "IAAFT surrogate") if match_spectrum else final_out
+    if match_spectrum:
+        final_out[active_map[:n_active]] = _spectral_project(active_buf[:n_active], target, reference[0], scale, row.size)
+        return _restore_scale(final_out, scale, "IAAFT surrogate")
+    final_out[active_map[:n_active]] = active_buf[:n_active]
+    return final_out
 
 
 def _copies(

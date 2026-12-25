@@ -39,6 +39,17 @@ def test_iaaft_subnormal_does_not_collapse_to_sorted_ramp():
     assert numpy.isfinite(copies).all()
     collapsed = sum(numpy.array_equal(row, sorted_x) for row in copies)
     assert collapsed < 10
+    # Extreme-scale IAAFT preserves exact sorted float64 samples and finite spectrum-matched output.
+    big = numpy.random.default_rng(12).standard_normal(64) * 1e300
+    amp_big = ce.iaaft_surrogates(big, 4, seed=2, max_iter=10, match="amplitudes")
+    numpy.testing.assert_array_equal(numpy.sort(amp_big), numpy.broadcast_to(numpy.sort(big), (4, 64)))
+    spec_big = ce.iaaft_surrogates(big, 4, seed=2, max_iter=10, match="spectrum")
+    assert numpy.isfinite(spec_big).all()
+    numpy.testing.assert_allclose(
+        numpy.abs(numpy.fft.rfft(spec_big / 1e300)),
+        numpy.broadcast_to(numpy.abs(numpy.fft.rfft(big / 1e300)), (4, 33)),
+        atol=1e-12,
+    )
 
 
 def test_iaaft_spectrum_match_preserves_spectrum_and_controls_bold_fpr():

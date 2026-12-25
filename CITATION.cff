@@ -5,7 +5,7 @@ authors:
   - family-names: Yin
     given-names: Don
 license: MIT
-version: 0.7.0
+version: 0.7.1
 date-released: 2026-12-25
 doi: 10.5281/zenodo.24503524
 repository-code: https://github.com/Don-Yin/complexeva

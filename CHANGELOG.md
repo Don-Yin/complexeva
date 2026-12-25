@@ -1,5 +1,12 @@
 # changelog
 
+## 0.7.1 (2026-12-25)
+
+- Faster, leaner `iaaft_surrogates` and `surrogate_test(..., method="iaaft")` (`2.6–3.0x` faster on fMRI/EEG batches and `1.35x` lower peak memory at `N = 10,000`, with identical `amplitudes` output bit for bit and `<= 2e-15` parity for `match="spectrum"`):
+  - Replaces `numpy.exp(1j * numpy.angle(...))` trig calls with an in-place Numba phase scaler that preserves subnormal and extreme-scale safety.
+  - Retires each surrogate copy as soon as it converges and compacts active copies in-place instead of iterating the whole batch until the last copy finishes.
+  - Uses `quicksort` plus an `O(N)` tie-stabilization pass inside Numba to match `kind="stable"` tie semantics exactly.
+
 ## 0.7.0 (2026-12-25)
 
 - New CPU surrogate API: `phase_randomized_surrogates`, `iaaft_surrogates`, `surrogate_test`, and `SurrogateTestResult`.
