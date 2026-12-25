@@ -2,7 +2,7 @@ import numpy
 from numba import njit
 from numpy.typing import ArrayLike, NDArray
 
-from ._validation import as_signals, unit_stride_rows
+from ._validation import MAX_SAFE_AMPLITUDE, MIN_SAFE_AMPLITUDE, as_signals, unit_stride_rows
 
 _MOMENT_BLOCK = 64  # Anchor short blocks to bound moment cancellation without per-sample divisions.
 
@@ -21,22 +21,30 @@ def _hjorth_row(values):
     """Hjorth parameters of one row, in one pass."""
     n = len(values)
     origin = values[0]
-    difference_origin = values[1] - origin
-    second_origin = (values[2] - values[1]) - difference_origin
-    previous = origin
+    max_abs = 0.0
+    for i in range(1, n):
+        diff = abs(values[i] - origin)
+        max_abs = max(max_abs, diff)
+    if max_abs == 0.0:
+        return numpy.nan, numpy.nan
+    scale = max_abs if max_abs < MIN_SAFE_AMPLITUDE or max_abs > MAX_SAFE_AMPLITUDE else 1.0
+    inv_scale = 1.0 / scale
+    difference_origin = (values[1] - origin) * inv_scale
+    second_origin = ((values[2] - values[1]) * inv_scale) - difference_origin
+    previous = 0.0
     previous_difference = 0.0
     count = count_difference = count_second = 0
     mean = mean_difference = mean_second = 0.0
     square = square_difference = square_second = 0.0
     for start in range(0, n, _MOMENT_BLOCK):
         stop = min(start + _MOMENT_BLOCK, n)
-        anchor = values[start]
-        difference_anchor = difference_origin if start == 0 else values[start] - values[start - 1]
-        second_anchor = second_origin if start == 0 else difference_anchor - (values[start - 1] - values[start - 2])
+        anchor = (values[start] - origin) * inv_scale
+        difference_anchor = difference_origin if start == 0 else (values[start] - values[start - 1]) * inv_scale
+        second_anchor = second_origin if start == 0 else difference_anchor - (values[start - 1] - values[start - 2]) * inv_scale
         block_sum = block_difference = block_second = 0.0
         block_square = block_square_difference = block_square_second = 0.0
         for i in range(start, stop):
-            value = values[i]
+            value = (values[i] - origin) * inv_scale
             centered = value - anchor
             block_sum += centered
             block_square += centered * centered
@@ -51,7 +59,7 @@ def _hjorth_row(values):
                     block_square_second += centered_second * centered_second
                 previous_difference = difference
             previous = value
-        count, mean, square = _merge_moments(count, mean, square, stop - start, anchor - origin, block_sum, block_square)
+        count, mean, square = _merge_moments(count, mean, square, stop - start, anchor, block_sum, block_square)
         count_difference, mean_difference, square_difference = _merge_moments(
             count_difference,
             mean_difference,

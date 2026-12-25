@@ -12,7 +12,7 @@ dimension = gpu.hfd(signals, k_max=10)
 
 Higuchi fractal dimension (`hfd`) and the shuffle test below accept one signal or a batch with time on the last axis. Set `device="cuda"`, `device="mps"` (Apple Metal) or `device="cpu"` to select where PyTorch runs. By default, PyTorch tensor inputs stay on their current device. For other inputs the order is CUDA, Apple Metal, then CPU.
 
-`hfd` returns a Python float for one signal or a NumPy array with one value per signal. Undefined fits give NaN. PyTorch uses float32 on Apple Metal and float64 on CUDA and the CPU, both for Higuchi and for generating shuffled signals. Use `device="cpu"` if you need float64 and do not have CUDA.
+`hfd` returns a Python float for one signal or a NumPy array with one value per signal. Undefined fits give NaN. PyTorch uses float32 on Apple Metal and float64 on CUDA and the CPU, both for Higuchi and for generating shuffled signals. Non-constant rows are centered and unit-scaled in float64 before transfer so large DC offsets and extreme scales do not lose precision on float32 devices, while constant rows are preserved directly. Use `device="cpu"` if you need float64 and do not have CUDA.
 
 Speed depends on batch size, device and data transfers. In the repository's local Apple Metal timings, neither standalone sample entropy nor Lempel–Ziv beat the package's CPU implementations at the tested batch sizes. Use `complexeva.sample_entropy` and `complexeva.lempel_ziv` for those measures.
 

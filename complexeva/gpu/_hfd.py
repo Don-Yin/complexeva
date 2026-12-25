@@ -4,13 +4,17 @@ import numpy
 import torch
 from numpy.typing import NDArray
 
-from .._validation import check_positive_int
-from ._inputs import Device, Signal, scalar_or_batch, tensor_rows
+from .._validation import as_signals, check_positive_int
+from ._inputs import Device, Signal, scalar_or_batch, select_device, tensor_rows
 
 
 def _hfd_rows(x: torch.Tensor, k_max: int) -> torch.Tensor:
     """Compute the Higuchi curve-length regression of each prepared row."""
     n = x.shape[-1]
+    # Center and unit-scale each non-constant row so float32 MPS neither overflows nor underflows.
+    centered = x - x[:, :1]
+    max_abs = centered.abs().amax(dim=-1, keepdim=True)
+    x = centered / torch.where(max_abs > 0, max_abs, torch.ones_like(max_abs))
     lengths = []
     for k in range(1, k_max + 1):
         diff = (x[:, k:] - x[:, :-k]).abs()
@@ -21,8 +25,30 @@ def _hfd_rows(x: torch.Tensor, k_max: int) -> torch.Tensor:
         lengths.append(lm.mean(dim=-1).log())
     y = torch.stack(lengths, dim=-1)
     log_inverse_k = -torch.arange(1, k_max + 1, device=x.device, dtype=x.dtype).log()
-    centered = log_inverse_k - log_inverse_k.mean()
-    return ((y - y.mean(dim=-1, keepdim=True)) * centered).sum(dim=-1) / centered.square().sum()
+    centered_k = log_inverse_k - log_inverse_k.mean()
+    return ((y - y.mean(dim=-1, keepdim=True)) * centered_k).sum(dim=-1) / centered_k.square().sum()
+
+
+def _prepare_hfd_input(x: Signal, device: Device) -> Signal:
+    """Normalize NumPy/array inputs in float64 before float32 MPS transfer to prevent DC cancellation and underflow/overflow."""
+    if isinstance(x, torch.Tensor) or select_device(x, device).type != "mps":
+        return x
+    values = as_signals(x)
+    if values.size == 0:
+        return values
+    arr = numpy.asarray(values, dtype=numpy.float64)
+    shape = arr.shape
+    rows = arr.reshape(-1, shape[-1]).copy()
+    for i in range(len(rows)):
+        row = rows[i]
+        with numpy.errstate(over="ignore"):
+            shifted = row - row[0]
+        if not numpy.isfinite(shifted).all():
+            largest = float(numpy.max(numpy.abs(row)))
+            shifted = (row / largest) - (row[0] / largest)
+        scale = float(numpy.max(numpy.abs(shifted)))
+        rows[i] = shifted / scale if scale > 0 else 0.0
+    return rows.reshape(shape)
 
 
 def hfd(x: Signal, k_max: int | numpy.integer = 10, *, device: Device = None) -> float | NDArray[numpy.float64]:
@@ -32,7 +58,7 @@ def hfd(x: Signal, k_max: int | numpy.integer = 10, *, device: Device = None) ->
     result is a Python float or a NumPy float64 batch. Undefined regressions
     return NaN. MPS computes in float32; CPU and CUDA use float64.
     """
-    rows, shape = tensor_rows(x, device)
+    rows, shape = tensor_rows(_prepare_hfd_input(x, device), device)
     n = rows.shape[-1]
     k_max = check_positive_int(k_max, "k_max", minimum=2)
     if k_max > n // 2:

@@ -1,5 +1,21 @@
 # changelog
 
+## 0.7.0 (2026-12-25)
+
+- New CPU surrogate API: `phase_randomized_surrogates`, `iaaft_surrogates`, `surrogate_test`, and `SurrogateTestResult`.
+  - `phase_randomized_surrogates(..., shared_phases=True)` applies shared interior phase shifts across batch channels (Prichard & Theiler 1994), preserving pairwise cross-spectra and linear correlations.
+  - `iaaft_surrogates(..., match="spectrum")` and `surrogate_test(..., match="spectrum")` end IAAFT on the exact Fourier-magnitude projection (preventing stopband power leakage on narrowband signals such as `0.01–0.10 Hz` fMRI).
+  - Fixed subnormal complex division overflow in IAAFT that could collapse surrogates to `numpy.sort(x)`, and fixed `(+inf) + (-inf)` finite-sum mean cancellation in `surrogate_test`.
+- New optional PyTorch backend (`pip install 'complexeva[gpu]'`): `gpu.hfd` and `gpu.spectrum_shuffle_test`.
+  - Centers and unit-scales non-constant rows in `float64` before GPU/Metal transfer and preserves constant rows exactly, preventing DC-offset `float32` false-positive inflation on Apple Metal, constant-signal `p = 0.05` roundoff artifacts, and extreme-amplitude overflow/underflow.
+- Numerical hardening across CPU measures:
+  - `hilbert_envelope` (`hfd_hilbert`, `lempel_ziv_hilbert`) short-circuits constant signals and rescales extreme amplitudes, removing non-power-of-2 FFT roundoff ripple (`N = 140, 261`, etc.).
+  - `svd_entropy` no longer walks its sliding Gram update across unembedded gaps when `order <= count < delay`.
+  - `dfa` skips residual passes on exact piecewise-linear windows (preventing `~1e-18` roundoff noise from corrupting slopes) and rescales extreme amplitudes.
+  - `lyapunov_exponent` rejects constant signals across all lengths in `_mean_period`, never leaves `-1` neighbour indices on distance overflow, and rescales extreme amplitudes.
+  - `correlation_dimension` fits slopes with shifted `log1p` centred OLS instead of uncentred `numpy.polyfit`.
+  - `default_radius`, `approximate_entropy`, `fuzzy_entropy`, `multiscale_entropy`, `hjorth`, `katz_fd`, and `lempel_ziv` guard against extreme-amplitude (`1e-200`, `1e200`–`1e308`) underflow/overflow; `multiscale_entropy` rejects `bool` elements inside sequence `scales`.
+
 ## 0.6.2 (2026-11-01)
 
 - `sample_entropy` returns NaN for a constant signal whose float standard deviation is not exactly zero (for example `numpy.full(100, 0.1)`), as documented; it returned -0.0 or raised before.

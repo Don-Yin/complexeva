@@ -2,7 +2,19 @@ import numpy
 from numba import njit
 from numpy.typing import ArrayLike, NDArray
 
-from ._validation import as_finite_1d, check_finite_real, check_positive_int
+from ._validation import (
+    MAX_SAFE_AMPLITUDE,
+    MIN_SAFE_AMPLITUDE,
+    _is_constant,
+    as_finite_1d,
+    check_finite_real,
+    check_positive_int,
+)
+
+# Squared distances stay normal and finite up to ~1e140 (1e140^2 * m << 1.8e308);
+# keeping 1e-140..1e140 unscaled preserves bit-exact parity at 1e+-100 while preventing overflow at >=1e150.
+_ORBIT_MIN_AMPLITUDE = 1e-140
+_ORBIT_MAX_AMPLITUDE = 1e140
 
 
 @njit(cache=True)
@@ -49,7 +61,7 @@ def _nearest_neighbours(Y: NDArray[numpy.float64], min_tsep: int, n_traj: int) -
         for dimension in range(m):
             delta = Y[i, dimension] - Y[first, dimension]
             best += delta * delta
-        best_j = first if best < numpy.inf else -1
+        best_j = first
         if best > 0:
             for direction in (-1, 1):
                 position = rank + direction
@@ -112,6 +124,8 @@ def _divergence(Y: NDArray[numpy.float64], min_tsep: int, trajectory_len: int) -
     for k in range(trajectory_len):
         total, count = 0.0, 0
         for i in range(n_traj):
+            if neighbour[i] < 0:
+                continue
             d = numpy.sqrt(numpy.sum((Y[i + k] - Y[neighbour[i] + k]) ** 2))
             if d > 0:
                 total += numpy.log(d)
@@ -133,7 +147,15 @@ def _mean_period(x: NDArray[numpy.float64]) -> int:
     Raises:
         ValueError: If the signal has zero spectral power, so a default window is undefined.
     """
-    psd = numpy.abs(numpy.fft.rfft(x - x.mean())) ** 2
+    if _is_constant(x):
+        raise ValueError(f"min_tsep cannot be inferred from constant data with value {x[0]!r}; set min_tsep explicitly")
+    shifted = x - x[0]
+    largest = float(numpy.max(numpy.abs(shifted)))
+    if largest == 0.0:
+        raise ValueError(f"min_tsep cannot be inferred from constant data with value {x[0]!r}; set min_tsep explicitly")
+    if largest < MIN_SAFE_AMPLITUDE or largest > MAX_SAFE_AMPLITUDE:
+        shifted = shifted / largest
+    psd = numpy.abs(numpy.fft.rfft(shifted - shifted.mean())) ** 2
     freqs = numpy.fft.rfftfreq(len(x))
     power = numpy.sum(psd[1:])
     if power == 0:
@@ -199,7 +221,12 @@ def lyapunov_exponent(
             f"series too short: len(x)={len(x)} gives {n_traj} trajectories for m={m}, tau={tau}, "
             f"trajectory_len={trajectory_len}, min_tsep={min_tsep}; require at least {2 * min_tsep + 2}"
         )
-    Y = numpy.stack([x[i * tau : i * tau + n_vectors] for i in range(m)], axis=1)
+    if _is_constant(x):
+        return -numpy.inf
+    shifted = x - x[0]
+    largest = float(numpy.max(numpy.abs(shifted)))
+    orbit_x = shifted / largest if largest < _ORBIT_MIN_AMPLITUDE or largest > _ORBIT_MAX_AMPLITUDE else x
+    Y = numpy.stack([orbit_x[i * tau : i * tau + n_vectors] for i in range(m)], axis=1)
     log_div = _divergence(Y, min_tsep, trajectory_len)
     ks = numpy.arange(trajectory_len)[fit_offset:]
     log_div = log_div[fit_offset:]

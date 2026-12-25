@@ -13,6 +13,7 @@ def _katz_core(values, start, n):
     first = numpy.float64(values.flat[start])
     previous = first
     # Four independent sums remove the scalar dependency bottleneck without fastmath or work arrays.
+    # hypot prevents squared-difference overflow at large finite amplitudes (>= 1e160).
     length0 = length1 = length2 = length3 = 0.0
     diameter0 = diameter1 = diameter2 = diameter3 = 0.0
     stop = 1 + 4 * ((n - 1) // 4)
@@ -21,39 +22,24 @@ def _katz_core(values, start, n):
         x1 = numpy.float64(values.flat[start + j + 1])
         x2 = numpy.float64(values.flat[start + j + 2])
         x3 = numpy.float64(values.flat[start + j + 3])
-        difference = x0 - previous
-        length0 += numpy.sqrt(1.0 + difference * difference)
-        difference = x1 - x0
-        length1 += numpy.sqrt(1.0 + difference * difference)
-        difference = x2 - x1
-        length2 += numpy.sqrt(1.0 + difference * difference)
-        difference = x3 - x2
-        length3 += numpy.sqrt(1.0 + difference * difference)
-        displacement = x0 - first
-        time = numpy.float64(j)
-        diameter0 = max(diameter0, time * time + displacement * displacement)
-        displacement = x1 - first
-        time = numpy.float64(j + 1)
-        diameter1 = max(diameter1, time * time + displacement * displacement)
-        displacement = x2 - first
-        time = numpy.float64(j + 2)
-        diameter2 = max(diameter2, time * time + displacement * displacement)
-        displacement = x3 - first
-        time = numpy.float64(j + 3)
-        diameter3 = max(diameter3, time * time + displacement * displacement)
+        length0 += numpy.hypot(1.0, x0 - previous)
+        length1 += numpy.hypot(1.0, x1 - x0)
+        length2 += numpy.hypot(1.0, x2 - x1)
+        length3 += numpy.hypot(1.0, x3 - x2)
+        diameter0 = max(diameter0, numpy.hypot(numpy.float64(j), x0 - first))
+        diameter1 = max(diameter1, numpy.hypot(numpy.float64(j + 1), x1 - first))
+        diameter2 = max(diameter2, numpy.hypot(numpy.float64(j + 2), x2 - first))
+        diameter3 = max(diameter3, numpy.hypot(numpy.float64(j + 3), x3 - first))
         previous = x3
     length = ((length0 + length1) + length2) + length3
-    diameter_squared = max(max(diameter0, diameter1), max(diameter2, diameter3))
+    diameter = max(max(diameter0, diameter1), max(diameter2, diameter3))
     for j in range(stop, n):
         value = numpy.float64(values.flat[start + j])
-        difference = value - previous
-        length += numpy.sqrt(1.0 + difference * difference)
-        displacement = value - first
-        time = numpy.float64(j)
-        diameter_squared = max(diameter_squared, time * time + displacement * displacement)
+        length += numpy.hypot(1.0, value - previous)
+        diameter = max(diameter, numpy.hypot(numpy.float64(j), value - first))
         previous = value
     log_steps = numpy.log10(n - 1)
-    return log_steps / (log_steps + numpy.log10(numpy.sqrt(diameter_squared) / length))
+    return log_steps / (log_steps + numpy.log10(diameter / length))
 
 
 @njit(cache=True)

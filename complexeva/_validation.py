@@ -132,6 +132,12 @@ def check_finite_real(value: float | numpy.floating | numpy.integer, name: str, 
 def default_radius(row: NDArray[numpy.float64], factor: float) -> float:
     """Return factor * std(row, ddof=0), but exactly 0 for an exactly constant row, whose rounded mean gives a nonzero or overflowing std.
 
-    The radius is not validated: each caller checks it under its own parameter name.
+    Extreme amplitudes outside [MIN_SAFE_AMPLITUDE, MAX_SAFE_AMPLITUDE] are rescaled before squaring so std neither
+    overflows to inf nor underflows to 0. The radius is not validated: each caller checks it under its own parameter name.
     """
-    return 0.0 if _is_constant(row) else float(factor * numpy.std(row, ddof=0))
+    if _is_constant(row):
+        return 0.0
+    largest = float(numpy.max(numpy.abs(row)))
+    if largest < MIN_SAFE_AMPLITUDE or largest > MAX_SAFE_AMPLITUDE:
+        return float(factor * numpy.std(row / largest, ddof=0) * largest)
+    return float(factor * numpy.std(row, ddof=0))

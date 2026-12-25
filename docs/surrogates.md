@@ -20,10 +20,10 @@ The callable receives one 1D `float64` signal at a time and must return one real
 
 | Method | Preserves | Use when |
 | --- | --- | --- |
-| `method="phase"` (default) | Mean and Fourier magnitudes up to roundoff. Interior phases are randomized; the zero-frequency bin and the even-length Nyquist bin are fixed. | The reference is a stationary random-phase signal. The original distribution of sample amplitudes need not be preserved. |
-| `method="iaaft"` | The exact sorted `float64` samples and approximate Fourier magnitudes. | The reference should also keep the original distribution of sample amplitudes. |
+| `method="phase"` (default) | Mean and Fourier magnitudes up to roundoff. Interior phases are randomized; the zero-frequency bin and the even-length Nyquist bin are fixed. Set `shared_phases=True` on `phase_randomized_surrogates` to keep cross-channel linear correlations intact across a batch (Prichard & Theiler 1994). | The reference is a stationary random-phase signal. The original distribution of sample amplitudes need not be preserved. |
+| `method="iaaft"` | The exact sorted `float64` samples (`match="amplitudes"`, default) or exact Fourier magnitudes (`match="spectrum"`), while approximating the other. | The reference should also keep the original distribution of sample amplitudes. Use `match="spectrum"` on narrowband signals (such as bandpassed fMRI) where rank-remapping leaks stopband power. |
 
-IAAFT means **iterative amplitude-adjusted Fourier transform**. Each copy starts as an independent time permutation. Iteration alternates matching Fourier magnitudes and remapping ranks to the original sorted samples. The final remapping preserves the samples, not the exact spectrum. `max_iter` limits the number of iterations (default 100); the algorithm stops earlier when the copies stop changing.
+IAAFT means **iterative amplitude-adjusted Fourier transform**. Each copy starts as an independent time permutation. Iteration alternates matching Fourier magnitudes and remapping ranks to the original sorted samples. By default (`match="amplitudes"`), the final remapping preserves the samples, not the exact spectrum; pass `match="spectrum"` to end on the exact Fourier-magnitude projection. `max_iter` limits the number of iterations (default 100); the algorithm stops earlier when the copies stop changing.
 
 ```python
 from complexeva import iaaft_surrogates, phase_randomized_surrogates

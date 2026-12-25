@@ -5,7 +5,7 @@ from numba import njit
 from numpy.typing import ArrayLike, NDArray
 
 from ._sampen_tree import _TREE_MAX_ORDER, _TREE_MIN_TEMPLATES, _build
-from ._validation import as_signals, check_finite_real, check_positive_int, float64_rows, unit_stride_rows
+from ._validation import as_signals, check_finite_real, check_positive_int, default_radius, float64_rows, unit_stride_rows
 
 
 @njit(cache=True)
@@ -139,7 +139,7 @@ def _entropy_rows(values, direct, order, radii):
 
 def _batch_radii(values: NDArray) -> NDArray[numpy.float64]:
     """Default r for every row, as in 1D."""
-    return numpy.fromiter((0.2 * numpy.std(row, ddof=0) for row in float64_rows(values)), numpy.float64)
+    return numpy.fromiter((default_radius(row, 0.2) for row in float64_rows(values)), numpy.float64)
 
 
 def approximate_entropy(
@@ -188,7 +188,7 @@ def approximate_entropy(
     if r is not None:
         r = check_finite_real(r, "r", allow_zero=True)
     if values.ndim == 1:
-        radius = check_finite_real(float(0.2 * numpy.std(values)) if r is None else r, "r", allow_zero=True)
+        radius = check_finite_real(default_radius(values, 0.2) if r is None else r, "r", allow_zero=True)
         return float(_entropy(values, order, radius))
     radii = _batch_radii(values) if r is None else numpy.full(values.size // n, r)
     for radius in radii:

@@ -74,11 +74,13 @@ def _multiscale_chunk(values, direct, scales, order, tolerances, modified, first
             else:
                 length = n - scale + 1 if modified else n // scale
                 for k in range(length):
-                    total = 0.0
                     start = k if modified else k * scale
-                    for offset in range(scale):
-                        total += row[start + offset]
-                    coarse[k] = total / scale
+                    # Anchor at row[start] so summing large finite samples (~1e308) cannot overflow to inf.
+                    anchor = row[start]
+                    total = 0.0
+                    for offset in range(1, scale):
+                        total += row[start + offset] - anchor
+                    coarse[k] = anchor + total / scale
                 current = coarse[:length]
             if modified and scale > 1:
                 count_m, count_m1 = _modified_counts(current, order, scale, tolerances[i])
@@ -114,6 +116,10 @@ def _scales_array(scales, n, order):
         maximum = check_positive_int(scales, "scales")
         factors = numpy.arange(1, maximum + 1, dtype=numpy.intp)
     else:
+        if isinstance(scales, (list, tuple)):
+            for item in scales:
+                if isinstance(item, (bool, numpy.bool_)):
+                    raise ValueError(f"scales must be an integer >= 1, got {item!r}")  # noqa: TRY004
         factors = as_array(scales, "scales")
         if factors.ndim != 1 or factors.size == 0:
             raise ValueError(f"scales must be a nonempty 1D sequence of positive integers, got {scales!r}")

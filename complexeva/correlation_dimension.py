@@ -84,10 +84,16 @@ def _correlation_dimension_row(x, order, delay, radii):
         return numpy.nan
     n = len(embedded)
     correlation = counts[nonzero] / (n * (n - 1))
-    # Use the supplied radii for the fit: their common rescaling only shifts
-    # the intercept, and fitting in original units avoids subnormal logarithms.
+    # Fit with shifted log1p coordinates and centred OLS so closely spaced radii stay well-conditioned.
     fit_radii = row_radii[nonzero] if radii is None else radii[nonzero]
-    return float(numpy.polyfit(numpy.log(fit_radii), numpy.log(correlation), 1)[0])
+    smallest = fit_radii[0]
+    lx = numpy.log1p((fit_radii - smallest) / smallest)
+    ly = numpy.log(correlation)
+    dx = lx - lx.mean()
+    denom = float(numpy.dot(dx, dx))
+    if denom == 0.0:
+        return numpy.nan
+    return float(numpy.dot(dx, ly - ly.mean()) / denom)
 
 
 def correlation_dimension(

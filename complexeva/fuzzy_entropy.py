@@ -17,15 +17,18 @@ def _templates(x, order):
     short = numpy.empty((count, order))
     long = numpy.empty((count, order + 1))
     for i in range(count):
-        mean = 0.0
+        # Anchor at x[i] so summing large finite samples (~1e308) cannot overflow to inf.
+        anchor = x[i]
+        delta_sum = 0.0
+        for k in range(1, order):
+            delta_sum += x[i + k] - anchor
+        next_delta = (delta_sum + (x[i + order] - anchor)) / (order + 1)
+        mean_delta = delta_sum / order
         for k in range(order):
-            mean += x[i + k]
-        next_mean = (mean + x[i + order]) / (order + 1)
-        mean /= order
-        for k in range(order):
-            short[i, k] = x[i + k] - mean
-            long[i, k] = x[i + k] - next_mean
-        long[i, order] = x[i + order] - next_mean
+            shifted = x[i + k] - anchor
+            short[i, k] = shifted - mean_delta
+            long[i, k] = shifted - next_delta
+        long[i, order] = (x[i + order] - anchor) - next_delta
     return short, long
 
 

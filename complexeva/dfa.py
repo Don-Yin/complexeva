@@ -4,7 +4,7 @@ import numpy
 from numba import get_num_threads, njit, prange
 from numpy.typing import ArrayLike, NDArray
 
-from ._validation import as_signals
+from ._validation import MAX_SAFE_AMPLITUDE, MIN_SAFE_AMPLITUDE, as_signals
 
 _RUN = 32  # squares summed plainly per run before the compensated combination
 _SPLIT = 134217729.0  # 2**27 + 1: Veltkamp constant that splits a float64 into two 26-bit halves
@@ -22,11 +22,20 @@ def _fluctuations(values: NDArray, scales: NDArray[numpy.int64], offset: int = 0
         n = values.size
     # Convert before subtraction: native integer/bool batches must have float64 scalar semantics.
     origin = numpy.float64(values.flat[offset])
+    max_abs = 0.0
+    for j in range(n):
+        diff = abs(numpy.float64(values.flat[offset + j]) - origin)
+        max_abs = max(max_abs, diff)
+    out = numpy.empty(len(scales))
+    if max_abs == 0.0:
+        for i in range(len(scales)):
+            out[i] = 0.0
+        return out
+    scale = max_abs if max_abs < MIN_SAFE_AMPLITUDE or max_abs > MAX_SAFE_AMPLITUDE else 1.0
     mean = 0.0
     for j in range(n):
-        mean += numpy.float64(values.flat[offset + j]) - origin
+        mean += (numpy.float64(values.flat[offset + j]) - origin) / scale
     mean /= n
-    out = numpy.empty(len(scales))
     for i in range(len(scales)):
         size = scales[i]
         count = n // size
@@ -38,14 +47,23 @@ def _fluctuations(values: NDArray, scales: NDArray[numpy.int64], offset: int = 0
         for k in range(count):
             start = offset + k * size
             before = profile
-            anchor = before + ((numpy.float64(values.flat[start]) - origin) - mean)
+            anchor = before + (((numpy.float64(values.flat[start]) - origin) / scale) - mean)
             level = 0.0
             cross = 0.0
+            # Profile is an exact straight line on a window iff raw samples start+1..start+size-1 are equal;
+            # skipping the residual pass avoids ~1e-18 floating-point noise masquerading as a nonzero F(s).
+            ref_val = numpy.float64(values.flat[start + 1])
+            window_linear = True
             for j in range(size):
-                profile += (numpy.float64(values.flat[start + j]) - origin) - mean
+                sample = numpy.float64(values.flat[start + j])
+                if j >= 2 and sample != ref_val:
+                    window_linear = False
+                profile += ((sample - origin) / scale) - mean
                 shifted = profile - anchor
                 level += shifted
                 cross += (j - half) * shifted
+            if window_linear:
+                continue
             level /= size
             slope = cross / spread
             split = _SPLIT * slope
@@ -58,7 +76,7 @@ def _fluctuations(values: NDArray, scales: NDArray[numpy.int64], offset: int = 0
             for first in range(0, size, _RUN):
                 run = 0.0
                 for j in range(first, min(first + _RUN, size)):
-                    replay += (numpy.float64(values.flat[start + j]) - origin) - mean
+                    replay += ((numpy.float64(values.flat[start + j]) - origin) / scale) - mean
                     residual = ((replay - centre) - slope_hi * (j - half)) - slope_lo * (j - half)
                     run += residual * residual
                 new_total = total + run

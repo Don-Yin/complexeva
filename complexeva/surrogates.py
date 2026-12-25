@@ -12,6 +12,7 @@ __all__ = ["SurrogateTestResult", "iaaft_surrogates", "phase_randomized_surrogat
 
 Seed = int | numpy.integer | numpy.random.Generator | None
 Method = Literal["phase", "iaaft"]
+Match = Literal["amplitudes", "spectrum"]
 Alternative = Literal["two-sided", "less", "greater"]
 Measure = Callable[[NDArray[numpy.float64]], ArrayLike]
 Score = float | NDArray[numpy.float64]
@@ -34,30 +35,69 @@ def _check_input(x: ArrayLike, n: int | numpy.integer) -> tuple[NDArray, int]:
     return values, check_positive_int(n, "n")
 
 
+def _check_match(match: str) -> Match:
+    """Validate the final IAAFT projection choice."""
+    if match not in ("amplitudes", "spectrum"):
+        raise ValueError(f"match must be 'amplitudes' or 'spectrum', got {match!r}")
+    return match
+
+
 def _fft_scale(row: NDArray[numpy.float64]) -> float:
     """Scale extreme amplitudes into a safe range for the Fourier transforms."""
     largest = float(numpy.max(numpy.abs(row)))
     return largest if 0 < largest < MIN_SAFE_AMPLITUDE or largest > MAX_SAFE_AMPLITUDE else 1.0
 
 
-def _phase_copies(row: NDArray[numpy.float64], n: int, rng: numpy.random.Generator, scale: float) -> NDArray[numpy.float64]:
-    """Independently rotate interior Fourier bins, leaving real endpoints fixed."""
-    spectrum = numpy.fft.rfft(row if scale == 1 else row / scale)
-    shuffled = numpy.broadcast_to(spectrum, (n, spectrum.size)).copy()
-    stop = 1 + (row.size - 1) // 2
-    angles = rng.uniform(-numpy.pi, numpy.pi, (n, stop - 1))
-    shuffled[:, 1:stop] *= numpy.exp(1j * angles)
-    copies = numpy.fft.irfft(shuffled, n=row.size)
+def _restore_scale(copies: NDArray[numpy.float64], scale: float, label: str) -> NDArray[numpy.float64]:
+    """Restore original amplitude units after scaled FFT arithmetic, failing cleanly on overflow."""
     if scale != 1:
         with numpy.errstate(over="ignore"):
             copies *= scale
         if not numpy.isfinite(copies).all():
-            raise ValueError(f"phase surrogate exceeds the float64 range in the units of x (maximum amplitude {scale!r})")
+            raise ValueError(f"{label} exceeds the float64 range in the units of x (maximum amplitude {scale!r})")
     return copies
 
 
+def _phase_copies(
+    row: NDArray[numpy.float64],
+    n: int,
+    rng: numpy.random.Generator,
+    scale: float,
+    rotation: NDArray[numpy.complex128] | None = None,
+) -> NDArray[numpy.float64]:
+    """Rotate interior Fourier bins, leaving real endpoints fixed."""
+    spectrum = numpy.fft.rfft(row if scale == 1 else row / scale)
+    shuffled = numpy.broadcast_to(spectrum, (n, spectrum.size)).copy()
+    stop = 1 + (row.size - 1) // 2
+    if rotation is None:
+        angles = rng.uniform(-numpy.pi, numpy.pi, (n, stop - 1))
+        shuffled[:, 1:stop] *= numpy.exp(1j * angles)
+    else:
+        shuffled[:, 1:stop] *= rotation
+    copies = numpy.fft.irfft(shuffled, n=row.size)
+    return _restore_scale(copies, scale, "phase surrogate")
+
+
+def _spectral_project(
+    copies: NDArray[numpy.float64], target: NDArray[numpy.float64], dc: complex, scale: float, size: int
+) -> NDArray[numpy.float64]:
+    """Replace Fourier magnitudes with target while keeping each copy's phases and the original DC bin."""
+    current = numpy.fft.rfft(copies if scale == 1 else copies / scale)
+    magnitude = numpy.abs(current)
+    # Compute unit phases via angle rather than complex division, which overflows to inf+nanj on subnormals.
+    phase = numpy.where(magnitude != 0, numpy.exp(1j * numpy.angle(current)), 1.0 + 0j)
+    projected = target * phase
+    projected[:, 0] = dc
+    return numpy.fft.irfft(projected, n=size)
+
+
 def _iaaft_copies(
-    row: NDArray[numpy.float64], n: int, rng: numpy.random.Generator, scale: float, max_iter: int
+    row: NDArray[numpy.float64],
+    n: int,
+    rng: numpy.random.Generator,
+    scale: float,
+    max_iter: int,
+    match: Match = "amplitudes",
 ) -> NDArray[numpy.float64]:
     """Alternate a Fourier-magnitude projection and an exact rank remapping."""
     reference = numpy.fft.rfft(row if scale == 1 else row / scale)
@@ -66,42 +106,66 @@ def _iaaft_copies(
     copies = rng.permuted(amplitudes, axis=-1)
     updated = numpy.empty_like(copies)
     for _ in range(max_iter):
-        current = numpy.fft.rfft(copies if scale == 1 else copies / scale)
-        magnitude = numpy.abs(current)
-        phase = numpy.divide(current, magnitude, out=numpy.ones_like(current), where=magnitude != 0)
-        projected = target * phase
-        projected[:, 0] = reference[0]
-        order = numpy.fft.irfft(projected, n=row.size).argsort(axis=-1, kind="stable")
+        spectral = _spectral_project(copies, target, reference[0], scale, row.size)
+        order = spectral.argsort(axis=-1, kind="stable")
         numpy.put_along_axis(updated, order, amplitudes, axis=-1)
         if numpy.array_equal(updated, copies):
-            break
+            if match == "spectrum":
+                return _restore_scale(spectral, scale, "IAAFT surrogate")
+            return updated
         copies, updated = updated, copies
+    if match == "spectrum":
+        spectral = _spectral_project(copies, target, reference[0], scale, row.size)
+        return _restore_scale(spectral, scale, "IAAFT surrogate")
     return copies
 
 
 def _copies(
-    row: NDArray[numpy.float64], n: int, rng: numpy.random.Generator, method: Method, max_iter: int
+    row: NDArray[numpy.float64],
+    n: int,
+    rng: numpy.random.Generator,
+    method: Method,
+    max_iter: int,
+    match: Match = "amplitudes",
+    rotation: NDArray[numpy.complex128] | None = None,
 ) -> NDArray[numpy.float64]:
     """Generate the whole surrogate batch for one signal."""
     if (method == "phase" and row.size == 2) or numpy.all(row == row[0]):
         return numpy.broadcast_to(row, (n, row.size)).copy()
     scale = _fft_scale(row)
-    return _phase_copies(row, n, rng, scale) if method == "phase" else _iaaft_copies(row, n, rng, scale, max_iter)
+    if method == "phase":
+        return _phase_copies(row, n, rng, scale, rotation=rotation)
+    return _iaaft_copies(row, n, rng, scale, max_iter, match=match)
 
 
-def _generate(values: NDArray, n: int, seed: Seed, method: Method, max_iter: int) -> NDArray[numpy.float64]:
+def _generate(
+    values: NDArray,
+    n: int,
+    seed: Seed,
+    method: Method,
+    max_iter: int,
+    *,
+    match: Match = "amplitudes",
+    shared_phases: bool = False,
+) -> NDArray[numpy.float64]:
     """Generate surrogates in input row order without copying the input batch."""
     rng = numpy.random.default_rng(seed)
     rows = float64_rows(values)
+    rotation: NDArray[numpy.complex128] | None = None
+    if shared_phases and method == "phase" and values.shape[-1] > 2 and values.size > 0:
+        stop = 1 + (values.shape[-1] - 1) // 2
+        rotation = numpy.exp(1j * rng.uniform(-numpy.pi, numpy.pi, (n, stop - 1)))
     if values.ndim == 1:
-        return _copies(next(rows), n, rng, method, max_iter)
+        return _copies(next(rows), n, rng, method, max_iter, match=match, rotation=rotation)
     output = numpy.empty((*values.shape[:-1], n, values.shape[-1]))
     for dest, row in zip(output.reshape(-1, n, values.shape[-1]), rows, strict=True):
-        dest[:] = _copies(row, n, rng, method, max_iter)
+        dest[:] = _copies(row, n, rng, method, max_iter, match=match, rotation=rotation)
     return output
 
 
-def phase_randomized_surrogates(x: ArrayLike, n: int | numpy.integer, *, seed: Seed = None) -> NDArray[numpy.float64]:
+def phase_randomized_surrogates(
+    x: ArrayLike, n: int | numpy.integer, *, seed: Seed = None, shared_phases: bool = False
+) -> NDArray[numpy.float64]:
     """Make random-phase surrogates with the input's mean and Fourier magnitudes.
 
     Args:
@@ -109,6 +173,9 @@ def phase_randomized_surrogates(x: ArrayLike, n: int | numpy.integer, *, seed: S
         n: Positive number of copies per signal.
         seed: Seed or NumPy random generator. An integer reproduces the same
             output for the same input; a generator advances in place.
+        shared_phases: When True on a batch, apply the same random interior phase
+            shifts across every channel for each surrogate copy (Prichard & Theiler
+            1994), preserving all pairwise cross-spectra and linear correlations.
 
     Returns:
         A float64 array of shape ``(*x.shape[:-1], n, x.shape[-1])``. The
@@ -116,11 +183,18 @@ def phase_randomized_surrogates(x: ArrayLike, n: int | numpy.integer, *, seed: S
         The sample amplitude distribution need not match the original.
     """
     values, n = _check_input(x, n)
-    return _generate(values, n, seed, "phase", 0)
+    if not isinstance(shared_phases, (bool, numpy.bool_)):
+        raise ValueError(f"shared_phases must be a bool, got {shared_phases!r}")  # noqa: TRY004
+    return _generate(values, n, seed, "phase", 0, shared_phases=bool(shared_phases))
 
 
 def iaaft_surrogates(
-    x: ArrayLike, n: int | numpy.integer, *, seed: Seed = None, max_iter: int | numpy.integer = 100
+    x: ArrayLike,
+    n: int | numpy.integer,
+    *,
+    seed: Seed = None,
+    max_iter: int | numpy.integer = 100,
+    match: Match = "amplitudes",
 ) -> NDArray[numpy.float64]:
     """Make iterative amplitude-adjusted Fourier transform (IAAFT) surrogates.
 
@@ -129,15 +203,17 @@ def iaaft_surrogates(
         n: Positive number of copies per signal.
         seed: Seed or NumPy random generator, as in :func:`phase_randomized_surrogates`.
         max_iter: Positive iteration cap. Iteration stops early if no copy changes.
+        match: Final projection step: ``"amplitudes"`` (default) ends on exact rank
+            remapping to the sorted input samples; ``"spectrum"`` ends on the exact
+            Fourier magnitude projection (recommended on narrowband/bandpassed signals
+            where rank-remapping leaks power into the stopband).
 
     Returns:
         A float64 array of shape ``(*x.shape[:-1], n, x.shape[-1])``. Each
-        copy starts from an independent permutation. The final rank remapping
-        preserves the sorted input samples exactly in float64; it only
-        approximates the Fourier magnitudes.
+        copy starts from an independent permutation.
     """
     values, n = _check_input(x, n)
-    return _generate(values, n, seed, "iaaft", check_positive_int(max_iter, "max_iter"))
+    return _generate(values, n, seed, "iaaft", check_positive_int(max_iter, "max_iter"), match=_check_match(match))
 
 
 def _score(measure: Measure, row: NDArray[numpy.float64]) -> float:
@@ -171,6 +247,7 @@ def surrogate_test(
     seed: Seed = None,
     alternative: Alternative = "two-sided",
     max_iter: int | numpy.integer = 100,
+    match: Match = "amplitudes",
 ) -> SurrogateTestResult:
     """Compare a scalar time-series measure with its score on surrogate signals.
 
@@ -184,6 +261,8 @@ def surrogate_test(
         seed: Seed or NumPy random generator, as in :func:`phase_randomized_surrogates`.
         alternative: ``"less"``, ``"greater"``, or ``"two-sided"`` (doubled smaller tail, capped at one).
         max_iter: Positive iteration cap, used only with ``method="iaaft"``.
+        match: Final IAAFT projection step (``"amplitudes"`` or ``"spectrum"``), used
+            only with ``method="iaaft"``.
 
     Returns:
         Observed score, surrogate mean, observed minus surrogate mean, and
@@ -199,18 +278,19 @@ def surrogate_test(
         raise ValueError(f"method must be 'phase' or 'iaaft', got {method!r}")
     if alternative not in ("less", "greater", "two-sided"):
         raise ValueError(f"alternative must be 'less', 'greater', or 'two-sided', got {alternative!r}")
+    checked_match = _check_match(match) if method == "iaaft" else "amplitudes"
     iterations = check_positive_int(max_iter, "max_iter") if method == "iaaft" else 0
     rng = numpy.random.default_rng(seed)
     results = numpy.empty((*values.shape[:-1], 4))
     for dest, row in zip(results.reshape(-1, 4), float64_rows(values), strict=True):
         observed = _score(measure, row)
-        copies = _copies(row, n, rng, method, iterations)
+        copies = _copies(row, n, rng, method, iterations, match=checked_match)
         scores = numpy.fromiter((_score(measure, copy) for copy in copies), numpy.float64, count=n)
         with numpy.errstate(invalid="ignore", over="ignore"):
             mean = float(scores.mean())
-        if numpy.isinf(mean) and numpy.isfinite(scores).all():  # A finite sum can overflow before division.
+        if not numpy.isfinite(mean) and numpy.isfinite(scores).all():  # Finite sums can overflow (+inf or +inf-inf=nan).
             scale = numpy.max(numpy.abs(scores))
-            mean = float((scores / scale).mean() * scale)
+            mean = float((scores / scale).mean() * scale) if scale > 0 else 0.0
         dest[:] = observed, mean, observed - mean, _pvalue(observed, scores, alternative)
     if values.ndim == 1:
         return SurrogateTestResult(*results.tolist())

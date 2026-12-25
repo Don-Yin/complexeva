@@ -74,7 +74,7 @@ def _svd_entropy_row(values, order, delay, divisor):
         gram[0, lag] = total
         gram[lag, 0] = total
         for left in range(1, columns - lag):
-            if column_stride % row_stride == 0:
+            if column_stride % row_stride == 0 and column_stride < rows * row_stride:
                 for start in range((left - 1) * column_stride, left * column_stride, row_stride):
                     total -= (values[start] / scale) * (values[start + lag * column_stride] / scale)
                     end = start + rows * row_stride

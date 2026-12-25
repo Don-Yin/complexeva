@@ -119,6 +119,25 @@ def _count_components(binary_array: NDArray[numpy.bool_]) -> int:
     return _count_packed(words, n)
 
 
+def _safe_mean(row: NDArray[numpy.float64]) -> float:
+    """Mean of row without overflowing on large finite amplitudes (~1e308)."""
+    with numpy.errstate(over="ignore"):
+        value = float(numpy.mean(row))
+    if numpy.isfinite(value):
+        return value
+    anchor = float(row[0])
+    return anchor + float(numpy.mean(row - anchor))
+
+
+def _safe_median(row: NDArray[numpy.float64]) -> float:
+    """Median of row without overflowing on large finite amplitudes (~1e308)."""
+    with numpy.errstate(over="ignore"):
+        value = float(numpy.median(row))
+    if numpy.isfinite(value):
+        return value
+    return float(_row_median(row, 0, row.size))
+
+
 def _binarize(vector: NDArray[numpy.float64], method: str) -> NDArray[numpy.bool_]:
     """Convert numeric samples to binary symbols for Lempel-Ziv counting.
 
@@ -139,9 +158,9 @@ def _binarize(vector: NDArray[numpy.float64], method: str) -> NDArray[numpy.bool
     if method == "diff":
         bits = numpy.diff(vector) > 0
     elif method == "mean":
-        bits = vector > numpy.mean(vector)
+        bits = vector > _safe_mean(vector)
     elif method == "median":
-        bits = vector > numpy.median(vector)
+        bits = vector > _safe_median(vector)
     else:
         raise ValueError(f"method must be 'mean', 'median', or 'diff', got {method!r}")
     return bits
@@ -203,7 +222,7 @@ def _row_median(values, offset, n):
     lower = row[0]
     for j in range(1, middle):
         lower = max(lower, row[j])
-    return (lower + upper) / 2
+    return lower + (upper - lower) / 2
 
 
 @njit(cache=True)
@@ -224,9 +243,9 @@ def _batch_lz(values: NDArray, method: str, normalize: bool) -> NDArray[numpy.in
     if method == "median" and n:
         _median_thresholds(values, thresholds)
     elif method == "mean" and n:
-        # Keep NumPy's pairwise summation order, exactly as in the scalar path.
+        # Keep NumPy's pairwise summation order on ordinary inputs; fall back to anchored mean on overflow.
         for i, row in enumerate(float64_rows(values)):
-            thresholds[i] = numpy.mean(row)
+            thresholds[i] = _safe_mean(row)
     else:
         thresholds.fill(0)
     # Links, packed symbols, prefix table, and small array headers fit within one
