@@ -1,5 +1,20 @@
 # changelog
 
+## 0.7.2 (2026-12-25)
+
+- Lossless speedups (exact float64 bit-parity verified across all 2,742 tests):
+  - `iaaft_surrogates`: stable `O(n)` 11-bit LSB radix argsort (parallel/serial, canonical `-0.0/+0.0`) with `O(L log L)` tie-run fallback (`3.4–28.9x` faster across continuous and tied signals).
+  - `approximate_entropy`: parallel batch execution bounded by the 12 MiB dual-tree workspace budget (`6.1–7.3x` faster on batches).
+  - `sample_entropy`, `approximate_entropy`, `fuzzy_entropy`, and `multiscale_entropy`: shared cache-chunked vectorized `default_radii` (`6.2x` faster batch tolerances).
+  - `lempel_ziv`: parallel buffer-reusing `_median_thresholds` (`6.3x` faster; `3.2x` end-to-end batch median) and chunked vectorized `_batch_means` (`1.7x` faster).
+  - `lyapunov_exponent`: allocation-free scalar `_divergence` inner loop (`2.0x` faster).
+- Numerical hardening and GPU/MPS fixes across 16 modules:
+  - `lempel_ziv`: overflow-safe exact IEEE-754 midpoint in `_row_median` (restoring exact 1D-vs-batch parity on `±1e308`), magnitude-scaled `_safe_mean` fallback, and warning-free `vector[1:] > vector[:-1]` diff binarization.
+  - `gpu.hfd` and `gpu.spectrum_shuffle_test`: normalize CPU `float64` tensors in `float64` before `float32` MPS transfer, factor extreme pre-scale/unit-scale products cleanly, guard `tolerance == 0.0` and `±1e308` subtraction overflows, and fail loudly on step-wave `_phase_shuffles` dtype overflow.
+  - `fuzzy_entropy`: `frexp`/`ldexp` rescaling eliminates log-cancellation error (`9.15e-12` to `2.84e-13`) and huge-`n` `NaN` poisoning while preserving a branch-free fast path (`1.05x` faster than `0.7.1`).
+  - `_hilbert` (`hfd_hilbert`, `lempel_ziv_hilbert`): keep unit-scaled envelope under `allow_unit_scale=True` to avoid deep-subnormal (`5e-324`) mantissa quantization and `1e308` Gibbs overshoot overflow.
+  - `hjorth`, `dfa`, `higuchi`, `katz_petrosian`, `lyapunov_exponent`, `multiscale_entropy`, `correlation_dimension`, and `_validation`: fix remaining `±1e308` / subnormal (`1e-310`–`5e-324`) overflows, underflows, and `errstate(all="raise")` issues.
+
 ## 0.7.1 (2026-12-25)
 
 - Faster, leaner `iaaft_surrogates` and `surrogate_test(..., method="iaaft")` (`2.6–3.0x` faster on fMRI/EEG batches and `1.35x` lower peak memory at `N = 10,000`, with identical `amplitudes` output bit for bit and `<= 2e-15` parity for `match="spectrum"`):

@@ -1,13 +1,26 @@
 """Baseline-centred fuzzy entropy with an exponential membership function."""
 
+import math
+
 import numpy
 from numba import get_num_threads, njit, prange
 from numpy.typing import ArrayLike, NDArray
 
-from ._validation import as_signals, check_finite_real, check_positive_int, default_radius, float64_rows, unit_stride_rows
+from ._validation import (
+    MAX_SAFE_AMPLITUDE,
+    MIN_SAFE_AMPLITUDE,
+    as_signals,
+    check_finite_real,
+    check_positive_int,
+    default_radii,
+    default_radius,
+    float64_rows,
+    unit_stride_rows,
+)
 
 _PARALLEL_MIN_TEMPLATES = 4096  # Amortize the parallel scheduler on a single long signal.
 _BATCH_COORDINATE_BUDGET = 60  # Bound concurrent template storage to 60 * N float64 values (12 default-order workers).
+_LN2 = math.log(2.0)
 
 
 @njit(cache=True)
@@ -32,31 +45,114 @@ def _templates(x, order):
     return short, long
 
 
-@njit(cache=True, inline="always")
-def _membership(distance, r, exponent):
-    """Fuzzy membership exp(-d**n / r)."""
-    if exponent == 2.0:
-        power = distance * distance
-    elif exponent == 1.0:
-        power = distance
+@njit(cache=True)
+def _prepare_templates(x, order, r, exponent):
+    """Build templates, rescaling extreme amplitudes and factoring scale/r via frexp to avoid log cancellation."""
+    largest = 0.0
+    for i in range(len(x)):
+        largest = max(largest, abs(x[i]))
+    if largest > MAX_SAFE_AMPLITUDE or (0.0 < largest < MIN_SAFE_AMPLITUDE):
+        scale = largest
+        scaled = numpy.empty(len(x), dtype=numpy.float64)
+        for i in range(len(x)):
+            scaled[i] = x[i] / scale
+        short, long = _templates(scaled, order)
     else:
-        power = distance**exponent
-    return numpy.exp(-power / r)
+        scale = 1.0
+        short, long = _templates(x, order)
+    if scale == 1.0 and r >= 1e-300 and (exponent == 2.0 or exponent == 1.0):
+        return short, long, True, 0.0, 0.0, 0, 0.0, 0, 0.0
+    ms, es = math.frexp(scale)
+    mr, er = math.frexp(r)
+    log_mr = math.log(mr)
+    log_r = numpy.log(r)
+    inv_r_eff = -1.0
+    if exponent == 1.0:
+        e_eff = es - er
+        if -1000 <= e_eff <= 1000:
+            inv_r_eff = math.ldexp(ms / mr, e_eff)
+    elif exponent == 2.0:
+        e_eff = 2 * es - er
+        if -1000 <= e_eff <= 1000:
+            inv_r_eff = math.ldexp((ms * ms) / mr, e_eff)
+    else:
+        e_diff = exponent * es - er
+        if -1000.0 <= e_diff <= 1000.0:
+            e_int = math.floor(e_diff + 0.5)
+            e_frac = e_diff - e_int
+            cand = math.ldexp(math.exp(exponent * math.log(ms) - log_mr + e_frac * _LN2), e_int)
+            if numpy.isfinite(cand) and cand >= 1e-300:
+                inv_r_eff = cand
+    return short, long, False, inv_r_eff, ms, es, log_mr, er, log_r
+
+
+@njit(cache=True, inline="always")
+def _membership_safe(distance, exponent, inv_r_eff, ms, es, log_mr, er, log_r):
+    """Fuzzy membership exp(-(distance * scale)**n / r), overflow-, underflow-, and cancellation-safe."""
+    if distance == 0.0:
+        return 1.0
+    if inv_r_eff > 0.0:
+        if exponent == 2.0:
+            power = distance * distance
+        elif exponent == 1.0:
+            power = distance
+        else:
+            power = distance**exponent
+        if numpy.isfinite(power) and power > 0.0:
+            return numpy.exp(-power * inv_r_eff)
+    md, ed = math.frexp(distance)
+    m_prod = md * ms
+    e_tot = ed + es
+    if m_prod < 0.5:
+        m_prod *= 2.0
+        e_tot -= 1
+    if exponent <= 1e6:
+        e_net = exponent * e_tot - er
+        arg = (exponent * math.log(m_prod) - log_mr) + e_net * _LN2
+    else:
+        log_d = 0.0 if (m_prod == 0.5 and e_tot == 1) else (math.log(m_prod) + e_tot * _LN2)
+        arg = exponent * log_d - log_r
+    return 0.0 if arg > 7.0 else numpy.exp(-numpy.exp(arg))
+
+
+@njit(cache=True, inline="always")
+def _pair_distances(short, long, i, j, order):
+    """Chebyshev distances between templates i and j at lengths order and order + 1."""
+    dm, dm1 = 0.0, 0.0
+    for k in range(order):
+        dm = max(dm, abs(short[i, k] - short[j, k]))
+        dm1 = max(dm1, abs(long[i, k] - long[j, k]))
+    dm1 = max(dm1, abs(long[i, order] - long[j, order]))
+    return dm, dm1
 
 
 @njit(cache=True)
 def _anchor_sums(short, long, i, r, exponent):
-    """Membership sums of one template against all later ones."""
+    """Branch-free membership sums for normal scales and exponents 1 or 2."""
+    b, a = 0.0, 0.0
+    order = short.shape[1]
+    if exponent == 2.0:
+        for j in range(i + 1, len(short)):
+            dm, dm1 = _pair_distances(short, long, i, j, order)
+            b += numpy.exp(-(dm * dm) / r)
+            a += numpy.exp(-(dm1 * dm1) / r)
+    else:
+        for j in range(i + 1, len(short)):
+            dm, dm1 = _pair_distances(short, long, i, j, order)
+            b += numpy.exp(-dm / r)
+            a += numpy.exp(-dm1 / r)
+    return b, a
+
+
+@njit(cache=True)
+def _anchor_sums_safe(short, long, i, exponent, inv_r_eff, ms, es, log_mr, er, log_r):
+    """Overflow- and underflow-safe membership sums of one template against all later ones."""
     b, a = 0.0, 0.0
     order = short.shape[1]
     for j in range(i + 1, len(short)):
-        dm, dm1 = 0.0, 0.0
-        for k in range(order):
-            dm = max(dm, abs(short[i, k] - short[j, k]))
-            dm1 = max(dm1, abs(long[i, k] - long[j, k]))
-        dm1 = max(dm1, abs(long[i, order] - long[j, order]))
-        b += _membership(dm, r, exponent)
-        a += _membership(dm1, r, exponent)
+        dm, dm1 = _pair_distances(short, long, i, j, order)
+        b += _membership_safe(dm, exponent, inv_r_eff, ms, es, log_mr, er, log_r)
+        a += _membership_safe(dm1, exponent, inv_r_eff, ms, es, log_mr, er, log_r)
     return b, a
 
 
@@ -75,12 +171,18 @@ def _entropy_serial(x, order, r, exponent):
     """FuzzyEn of one signal, serially."""
     if r == 0.0:
         return numpy.nan
-    short, long = _templates(x, order)
+    short, long, fast, inv_r_eff, ms, es, log_mr, er, log_r = _prepare_templates(x, order, r, exponent)
     b, a = 0.0, 0.0
-    for i in range(len(short) - 1):
-        bi, ai = _anchor_sums(short, long, i, r, exponent)
-        b += bi
-        a += ai
+    if fast:
+        for i in range(len(short) - 1):
+            bi, ai = _anchor_sums(short, long, i, r, exponent)
+            b += bi
+            a += ai
+    else:
+        for i in range(len(short) - 1):
+            bi, ai = _anchor_sums_safe(short, long, i, exponent, inv_r_eff, ms, es, log_mr, er, log_r)
+            b += bi
+            a += ai
     return _finish(b, a)
 
 
@@ -89,14 +191,21 @@ def _entropy_parallel(x, order, r, exponent):
     """FuzzyEn of one signal in parallel, summed in fixed order."""
     if r == 0.0:
         return numpy.nan
-    short, long = _templates(x, order)
+    short, long, fast, inv_r_eff, ms, es, log_mr, er, log_r = _prepare_templates(x, order, r, exponent)
     sums = numpy.empty((len(short) - 1, 2))
     # Pair long and short triangle rows so each scheduled iteration does equal work.
-    for i in prange((len(sums) + 1) // 2):
-        sums[i, 0], sums[i, 1] = _anchor_sums(short, long, i, r, exponent)
-        j = len(sums) - 1 - i
-        if j != i:
-            sums[j, 0], sums[j, 1] = _anchor_sums(short, long, j, r, exponent)
+    if fast:
+        for i in prange((len(sums) + 1) // 2):
+            sums[i, 0], sums[i, 1] = _anchor_sums(short, long, i, r, exponent)
+            j = len(sums) - 1 - i
+            if j != i:
+                sums[j, 0], sums[j, 1] = _anchor_sums(short, long, j, r, exponent)
+    else:
+        for i in prange((len(sums) + 1) // 2):
+            sums[i, 0], sums[i, 1] = _anchor_sums_safe(short, long, i, exponent, inv_r_eff, ms, es, log_mr, er, log_r)
+            j = len(sums) - 1 - i
+            if j != i:
+                sums[j, 0], sums[j, 1] = _anchor_sums_safe(short, long, j, exponent, inv_r_eff, ms, es, log_mr, er, log_r)
     b, a = 0.0, 0.0
     for i in range(len(sums)):
         b += sums[i, 0]
@@ -185,11 +294,12 @@ def fuzzy_entropy(
         return float(kernel(values, order, r, exponent))
     rows = values.size // length
     if r is None:
-        radii = numpy.fromiter(
-            (check_finite_real(default_radius(row, 0.2), "r", allow_zero=True) for row in float64_rows(values)), numpy.float64
-        )
+        radii = default_radii(values, 0.2)
+        invalid = radii[~numpy.isfinite(radii)]
+        if invalid.size:
+            check_finite_real(float(invalid[0]), "r", allow_zero=True)
     else:
-        radii = numpy.full(rows, r)
+        radii = numpy.full(rows, r, dtype=numpy.float64)
     direct = unit_stride_rows(values)
     coordinates = 2 * order + 1 + (direct is None)
     capacity = min(get_num_threads(), max(1, _BATCH_COORDINATE_BUDGET // coordinates))

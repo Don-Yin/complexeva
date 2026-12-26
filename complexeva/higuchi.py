@@ -3,7 +3,7 @@ from numba import njit
 from numpy.typing import ArrayLike, NDArray
 
 from ._hilbert import hilbert_envelope
-from ._validation import as_signals, check_positive_int, unit_stride_rows
+from ._validation import MIN_SAFE_AMPLITUDE, as_signals, check_positive_int, unit_stride_rows
 
 
 @njit(cache=True, fastmath={"reassoc"})
@@ -15,11 +15,19 @@ def _curve_length(x: NDArray[numpy.float64], m: int, k: int, n_max: int) -> floa
     return total
 
 
-@njit(cache=True)
-def _hfd_core(x: NDArray[numpy.float64], k_max: int, lengths: NDArray[numpy.float64] | None = None) -> float:
-    """HFD of one signal."""
+@njit(cache=True, fastmath={"reassoc"})
+def _curve_length_scaled(x: NDArray[numpy.float64], m: int, k: int, n_max: int, scale: float) -> float:
+    """Higuchi curve length scaled by 1/scale so extreme amplitudes (~1e308, ~1e-320) stay normal."""
+    total = 0.0
+    for i in range(1, n_max + 1):
+        total += numpy.abs(x[m + i * k] / scale - x[m + (i - 1) * k] / scale)
+    return total
+
+
+@njit(cache=True, inline="always")
+def _fill_curve_lengths(x: NDArray[numpy.float64], k_max: int, L: NDArray[numpy.float64], scale: float):
+    """Fill log curve lengths L[0..k_max-1]; returns (ok, sum_x, sum_L)."""
     N = len(x)
-    L = numpy.empty(k_max) if lengths is None else lengths
     sum_x = 0.0
     sum_L = 0.0
     for k in range(1, k_max + 1):
@@ -27,12 +35,30 @@ def _hfd_core(x: NDArray[numpy.float64], k_max: int, lengths: NDArray[numpy.floa
         for m in range(k):
             # Higuchi (1988): M = floor((N - m) / k) increments with 1-based m, i.e. (N - 1 - m) // k here
             n_max = (N - 1 - m) // k
-            Lmk = _curve_length(x, m, k, n_max)
+            Lmk = _curve_length(x, m, k, n_max) if scale == 1.0 else _curve_length_scaled(x, m, k, n_max, scale)
             Lmk *= (N - 1) / (n_max * k)  # normalisation factor
             Lk += Lmk / k  # curve length L_m(k); without /k the slope is D - 1
+        if scale == 1.0 and (not numpy.isfinite(Lk) or (k == 1 and 0.0 < Lk < MIN_SAFE_AMPLITUDE)):
+            return False, 0.0, 0.0
         L[k - 1] = numpy.log(Lk / k)
         sum_L += L[k - 1]
         sum_x += numpy.log(1.0 / k)
+    return True, sum_x, sum_L
+
+
+@njit(cache=True)
+def _hfd_core(x: NDArray[numpy.float64], k_max: int, lengths: NDArray[numpy.float64] | None = None) -> float:
+    """HFD of one signal."""
+    N = len(x)
+    L = numpy.empty(k_max) if lengths is None else lengths
+    ok, sum_x, sum_L = _fill_curve_lengths(x, k_max, L, 1.0)
+    if not ok:
+        max_abs = 0.0
+        for i in range(N):
+            max_abs = max(max_abs, numpy.abs(x[i]))
+        if max_abs == 0.0:
+            return numpy.nan
+        _, sum_x, sum_L = _fill_curve_lengths(x, k_max, L, max_abs)
     mean_x = sum_x / k_max
     mean_L = sum_L / k_max
     numerator = 0.0
@@ -111,4 +137,4 @@ def hfd_hilbert(x: ArrayLike, k_max: int | numpy.integer = 10) -> float:
             the integer range accepted by hfd.
     """
     # The envelope is one signal, so hfd returns a float.
-    return float(hfd(hilbert_envelope(x, "x"), k_max=k_max))
+    return float(hfd(hilbert_envelope(x, "x", allow_unit_scale=True), k_max=k_max))

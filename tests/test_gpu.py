@@ -164,3 +164,60 @@ def test_torch_inputs_and_validation(tensor_backend, device):
         gpu.hfd(rows, k_max=13, device=device)
     with pytest.raises(ValueError, match="n_shuffles"):
         gpu.spectrum_shuffle_test(rows, n_shuffles=0, device=device)
+
+
+def test_gpu_hfd_float64_tensor_mps_and_extreme_span(tensor_backend, device):
+    torch, gpu = tensor_backend
+    rng = numpy.random.default_rng(31)
+    base = rng.normal(size=128).cumsum()
+    ref_base = cpu.hfd(base)
+    tol = 2e-6 if device == "mps" else 1e-12
+    # CPU float64 tensors transferred to MPS must normalize in float64 before float32 cast (no overflow/underflow/DC loss).
+    for arr in (base * 1e100, base * 1e-100, 1e8 + base, base * 1e-310):
+        t64 = torch.tensor(arr, dtype=torch.float64)
+        got = gpu.hfd(t64, device=device)
+        assert got == pytest.approx(cpu.hfd(arr), abs=tol)
+        assert got == pytest.approx(ref_base, abs=2e-6)
+    # Opposite-sign +/-1e308 span must not overflow x - x[:, :1] on either CPU or MPS.
+    big_span = numpy.concatenate([[-1e308, 1e308], rng.uniform(-0.9, 0.9, 126) * 1e308])
+    ref_span = cpu.hfd(big_span / 1e308)
+    assert gpu.hfd(big_span, device=device) == pytest.approx(ref_span, abs=tol)
+    assert gpu.hfd(torch.tensor(big_span, dtype=torch.float64), device=device) == pytest.approx(ref_span, abs=tol)
+    # Float32 tensor at +/-3e38 already on target device must not overflow x - x[:, :1].
+    alt32 = numpy.where(rng.normal(size=128) > 0, 3e38, -3e38).astype(numpy.float32)
+    ref_alt32 = cpu.hfd(numpy.where(alt32 > 0, 1.0, -1.0))
+    t32 = torch.tensor(alt32, dtype=torch.float32, device=device)
+    assert gpu.hfd(t32, device=device) == pytest.approx(ref_alt32, abs=2e-6)
+    # Non-finite CPU float64 tensor targeting MPS/CPU still reports the exact index.
+    bad64 = torch.tensor(base, dtype=torch.float64).reshape(2, 64)
+    bad64[1, 5] = float("nan")
+    with pytest.raises(ValueError, match=r"finite.*index \(1, 5\)"):
+        gpu.hfd(bad64, device=device)
+
+
+def test_gpu_shuffle_factored_scale_overflow_and_underflow(tensor_backend, device):
+    torch, gpu = tensor_backend
+    from complexeva.gpu._shuffle import _phase_shuffles
+
+    # Skewed +/-1e308 row has sc * pre_scale > DBL_MAX; factored tolerance scaling must stay finite and match rescaled ref.
+    skew = numpy.concatenate([[-1e308], numpy.full(63, 1e308)])
+    skew[10], skew[20], skew[30] = 0.5e308, 0.2e308, 0.8e308
+    ref = gpu.spectrum_shuffle_test(skew / 1e308, order=2, tolerance=1.0, n_shuffles=7, seed=0, device=device)
+    got = gpu.spectrum_shuffle_test(skew, order=2, tolerance=1e308, n_shuffles=7, seed=0, device=device)
+    numpy.testing.assert_allclose(got.observed, ref.observed, atol=1e-12)
+    numpy.testing.assert_allclose(got.shuffled, ref.shuffled, atol=1e-12)
+    numpy.testing.assert_allclose(got.pvalue, ref.pvalue, atol=1e-12)
+
+    # Deep subnormal signal whose sc * pre_scale would underflow to 0.0 must stay exact for positive and zero tolerances.
+    tiny = numpy.array([5e-324, 0.0] * 32, dtype=numpy.float64)
+    got_pos = gpu.spectrum_shuffle_test(tiny, order=2, tolerance=1e-323, n_shuffles=5, seed=0, device=device)
+    assert numpy.isfinite(got_pos.observed) and numpy.isfinite(got_pos.shuffled).all() and numpy.isfinite(got_pos.pvalue)
+    got_zero = gpu.spectrum_shuffle_test(tiny, order=2, tolerance=0.0, n_shuffles=5, seed=0, device=device)
+    assert numpy.isnan(got_zero.observed) and numpy.isnan(got_zero.shuffled).all() and numpy.isnan(got_zero.pvalue)
+
+    # Direct _phase_shuffles on extreme opposite-sign tensor must stay finite without subtraction overflow.
+    dtype = torch.float32 if device == "mps" else torch.float64
+    limit = 3e38 if device == "mps" else 1e308
+    t_ext = torch.tensor(numpy.tile([-limit, limit], 32), dtype=dtype, device=device)[None, :]
+    copies = _phase_shuffles(t_ext, 3, numpy.random.default_rng(1))
+    assert bool(copies.isfinite().all())

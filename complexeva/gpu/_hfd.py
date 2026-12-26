@@ -5,14 +5,21 @@ import torch
 from numpy.typing import NDArray
 
 from .._validation import as_signals, check_positive_int
-from ._inputs import Device, Signal, scalar_or_batch, select_device, tensor_rows
+from ._inputs import Device, Signal, _real_tensor, scalar_or_batch, select_device, tensor_rows
 
 
 def _hfd_rows(x: torch.Tensor, k_max: int) -> torch.Tensor:
     """Compute the Higuchi curve-length regression of each prepared row."""
     n = x.shape[-1]
-    # Center and unit-scale each non-constant row so float32 MPS neither overflows nor underflows.
-    centered = x - x[:, :1]
+    # Center and unit-scale each non-constant row so extreme ranges (+/-1e308 f64, +/-3e38 f32) stay finite.
+    origin = x[:, :1]
+    centered = x - origin
+    bad = ~centered.isfinite().all(dim=-1, keepdim=True)
+    if bool(bad.any()):
+        largest = x.abs().amax(dim=-1, keepdim=True)
+        safe_largest = torch.where(largest > 0, largest, torch.ones_like(largest))
+        scaled = x / safe_largest
+        centered = torch.where(bad, scaled - scaled[:, :1], centered)
     max_abs = centered.abs().amax(dim=-1, keepdim=True)
     x = centered / torch.where(max_abs > 0, max_abs, torch.ones_like(max_abs))
     lengths = []
@@ -29,14 +36,8 @@ def _hfd_rows(x: torch.Tensor, k_max: int) -> torch.Tensor:
     return ((y - y.mean(dim=-1, keepdim=True)) * centered_k).sum(dim=-1) / centered_k.square().sum()
 
 
-def _prepare_hfd_input(x: Signal, device: Device) -> Signal:
-    """Normalize NumPy/array inputs in float64 before float32 MPS transfer to prevent DC cancellation and underflow/overflow."""
-    if isinstance(x, torch.Tensor) or select_device(x, device).type != "mps":
-        return x
-    values = as_signals(x)
-    if values.size == 0:
-        return values
-    arr = numpy.asarray(values, dtype=numpy.float64)
+def _normalize_hfd_array(arr: NDArray[numpy.float64]) -> NDArray[numpy.float64]:
+    """Center and unit-scale each row in float64 without overflowing on extreme ranges."""
     shape = arr.shape
     rows = arr.reshape(-1, shape[-1]).copy()
     for i in range(len(rows)):
@@ -49,6 +50,29 @@ def _prepare_hfd_input(x: Signal, device: Device) -> Signal:
         scale = float(numpy.max(numpy.abs(shifted)))
         rows[i] = shifted / scale if scale > 0 else 0.0
     return rows.reshape(shape)
+
+
+def _prepare_hfd_input(x: Signal, device: Device) -> Signal:
+    """Normalize host arrays and non-MPS tensors in float64 before float32 MPS transfer."""
+    if select_device(x, device).type != "mps":
+        return x
+    if isinstance(x, torch.Tensor):
+        values = _real_tensor(x)
+        if values.device.type == "mps":
+            return values
+        finite = values.isfinite()
+        if not bool(finite.all()):
+            index = tuple((~finite).nonzero()[0].tolist())
+            raise ValueError(
+                f"x must be finite in {values.dtype} on {values.device}, got {values[index].item()} at index {index}"
+            )
+        if values.numel() == 0:
+            return values
+        return _normalize_hfd_array(values.cpu().to(dtype=torch.float64).numpy())
+    values_np = as_signals(x)
+    if values_np.size == 0:
+        return values_np
+    return _normalize_hfd_array(numpy.asarray(values_np, dtype=numpy.float64))
 
 
 def hfd(x: Signal, k_max: int | numpy.integer = 10, *, device: Device = None) -> float | NDArray[numpy.float64]:

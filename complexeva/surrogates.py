@@ -4,10 +4,13 @@ from collections.abc import Callable
 from typing import Literal, NamedTuple
 
 import numpy
-from numba import njit
+from numba import get_num_threads, njit, prange
 from numpy.typing import ArrayLike, NDArray
 
 from ._validation import MAX_SAFE_AMPLITUDE, MIN_SAFE_AMPLITUDE, as_signals, check_positive_int, float64_rows
+
+_RADIX_MIN_SAMPLES = 512
+_RADIX_SCRATCH_BYTES = 16 * 1024 * 1024
 
 __all__ = ["SurrogateTestResult", "iaaft_surrogates", "phase_randomized_surrogates", "surrogate_test"]
 
@@ -105,6 +108,105 @@ def _scale_phases_inplace(current: NDArray[numpy.complex128], target: NDArray[nu
                     current[i, j] = complex(sr * inv_norm, si * inv_norm)
 
 
+@njit(cache=True, inline="always")
+def _prefix_sum_2048(counts):
+    """Convert 2048 bucket histograms into exclusive prefix offsets in place."""
+    total = 0
+    for b in range(2048):
+        c = counts[b]
+        counts[b] = total
+        total += c
+
+
+@njit(cache=True)
+def _radix_argsort_row(vals_f64, vals_u64, keys, idx_a, idx_b, counts, out):
+    """Exact stable O(n) LSB radix argsort for finite float64 values, matching argsort(kind='stable')."""
+    n = vals_f64.size
+    mask = numpy.uint64(0x7FF)
+    for b in range(2048):
+        counts[b] = 0
+    for i in range(n):
+        if vals_f64[i] == 0.0:
+            k = numpy.uint64(0x8000000000000000)
+        else:
+            u = vals_u64[i]
+            k = ~u if (u >> numpy.uint64(63)) else (u ^ numpy.uint64(0x8000000000000000))
+        keys[i] = k
+        counts[k & mask] += 1
+    _prefix_sum_2048(counts)
+    for i in range(n):
+        bucket = keys[i] & mask
+        pos = counts[bucket]
+        idx_a[pos] = i
+        counts[bucket] = pos + 1
+    src = idx_a
+    dst = idx_b
+    for shift in (numpy.uint64(11), numpy.uint64(22), numpy.uint64(33), numpy.uint64(44), numpy.uint64(55)):
+        for b in range(2048):
+            counts[b] = 0
+        for i in range(n):
+            counts[(keys[src[i]] >> shift) & mask] += 1
+        skip = False
+        for b in range(2048):
+            if counts[b] == n:
+                skip = True
+                break
+        if skip:
+            continue
+        _prefix_sum_2048(counts)
+        for i in range(n):
+            idx = src[i]
+            bucket = (keys[idx] >> shift) & mask
+            pos = counts[bucket]
+            dst[pos] = idx
+            counts[bucket] = pos + 1
+        src, dst = dst, src
+    for i in range(n):
+        out[i] = src[i]
+
+
+@njit(cache=True)
+def _radix_argsort_chunk(spectral, u64, out, keys, idx_a, idx_b, counts, begin, end):
+    """Stable radix argsort for rows begin to end, reusing one scratch workspace."""
+    for k in range(begin, end):
+        _radix_argsort_row(spectral[k], u64[k], keys, idx_a, idx_b, counts, out[k])
+
+
+@njit(cache=True)
+def _radix_argsort_serial(spectral, out):
+    """Stable radix argsort across rows, reusing one scratch workspace."""
+    n_rows, n = spectral.shape
+    u64 = spectral.view(numpy.uint64)
+    keys = numpy.empty(n, dtype=numpy.uint64)
+    idx_a = numpy.empty(n, dtype=numpy.intp)
+    idx_b = numpy.empty(n, dtype=numpy.intp)
+    counts = numpy.empty(2048, dtype=numpy.intp)
+    _radix_argsort_chunk(spectral, u64, out, keys, idx_a, idx_b, counts, 0, n_rows)
+
+
+@njit(cache=True, parallel=True)
+def _radix_argsort_parallel(spectral, out, chunks):
+    """Stable radix argsort across rows in parallel, with one workspace per chunk."""
+    n_rows, n = spectral.shape
+    u64 = spectral.view(numpy.uint64)
+    keys_buf = numpy.empty((chunks, n), dtype=numpy.uint64)
+    idx_a_buf = numpy.empty((chunks, n), dtype=numpy.intp)
+    idx_b_buf = numpy.empty((chunks, n), dtype=numpy.intp)
+    counts_buf = numpy.empty((chunks, 2048), dtype=numpy.intp)
+    for chunk in prange(chunks):
+        _radix_argsort_chunk(
+            spectral,
+            u64,
+            out,
+            keys_buf[chunk],
+            idx_a_buf[chunk],
+            idx_b_buf[chunk],
+            counts_buf[chunk],
+            n_rows * chunk // chunks,
+            n_rows * (chunk + 1) // chunks,
+        )
+
+
 @njit(cache=True)
 def _apply_order_and_compact(
     order: NDArray[numpy.intp],
@@ -115,6 +217,7 @@ def _apply_order_and_compact(
     active_map: NDArray[numpy.int64],
     n_active: int,
     match_spectrum: bool,
+    stabilize: bool = True,
 ) -> int:
     """Stabilize any ties in quicksort order, retire converged copies, and compact active copies in-place."""
     n_samples = sorted_amps.size
@@ -122,23 +225,31 @@ def _apply_order_and_compact(
     for k in range(n_active):
         row_ord = order[k]
         row_spec = spectral[k]
-        # Enforce exact stable order across any tied values in O(n_samples) time (zero work when distinct).
-        pos = 0
-        while pos < n_samples - 1:
-            if row_spec[row_ord[pos]] == row_spec[row_ord[pos + 1]]:
-                end = pos + 2
-                while end < n_samples and row_spec[row_ord[end]] == row_spec[row_ord[pos]]:
-                    end += 1
-                for p in range(pos + 1, end):
-                    key = row_ord[p]
-                    q = p - 1
-                    while q >= pos and row_ord[q] > key:
-                        row_ord[q + 1] = row_ord[q]
-                        q -= 1
-                    row_ord[q + 1] = key
-                pos = end
-            else:
-                pos += 1
+        if stabilize:
+            # Enforce exact stable order across tied values in O(n_samples + sum L log L) time.
+            pos = 0
+            while pos < n_samples - 1:
+                if row_spec[row_ord[pos]] == row_spec[row_ord[pos + 1]]:
+                    end = pos + 2
+                    while end < n_samples and row_spec[row_ord[end]] == row_spec[row_ord[pos]]:
+                        end += 1
+                    run_len = end - pos
+                    if run_len == 2:
+                        if row_ord[pos] > row_ord[pos + 1]:
+                            row_ord[pos], row_ord[pos + 1] = row_ord[pos + 1], row_ord[pos]
+                    elif run_len <= 16:
+                        for p in range(pos + 1, end):
+                            key = row_ord[p]
+                            q = p - 1
+                            while q >= pos and row_ord[q] > key:
+                                row_ord[q + 1] = row_ord[q]
+                                q -= 1
+                            row_ord[q + 1] = key
+                    else:
+                        row_ord[pos:end].sort()
+                    pos = end
+                else:
+                    pos += 1
         changed = False
         for j in range(n_samples):
             if sorted_amps[j] != active_buf[k, row_ord[j]]:
@@ -185,17 +296,33 @@ def _iaaft_copies(
     final_out = numpy.empty_like(active_buf)
     active_map = numpy.arange(n, dtype=numpy.int64)
     match_spectrum = match == "spectrum"
+    n_samples = row.size
+    order_buf = numpy.empty((n, n_samples), dtype=numpy.intp) if n_samples >= _RADIX_MIN_SAMPLES else None
     n_active = n
     for _ in range(max_iter):
-        spectral = _spectral_project(active_buf[:n_active], target, reference[0], scale, row.size)
-        order = spectral.argsort(axis=-1, kind="quicksort")
+        spectral = _spectral_project(active_buf[:n_active], target, reference[0], scale, n_samples)
+        if order_buf is not None and (n_active > 1 and n_active * n_samples >= 4096 or n_samples >= 2048):
+            order = order_buf[:n_active]
+            chunks = (
+                min(n_active, get_num_threads(), max(1, _RADIX_SCRATCH_BYTES // (24 * n_samples + 16384)))
+                if n_active > 1 and n_active * n_samples >= 4096
+                else 1
+            )
+            if chunks > 1:
+                _radix_argsort_parallel(spectral, order, chunks)
+            else:
+                _radix_argsort_serial(spectral, order)
+            stabilize = False
+        else:
+            order = spectral.argsort(axis=-1, kind="quicksort")
+            stabilize = True
         n_active = _apply_order_and_compact(
-            order, spectral, sorted_amps, active_buf, final_out, active_map, n_active, match_spectrum
+            order, spectral, sorted_amps, active_buf, final_out, active_map, n_active, match_spectrum, stabilize
         )
         if n_active == 0:
             return _restore_scale(final_out, scale, "IAAFT surrogate") if match_spectrum else final_out
     if match_spectrum:
-        final_out[active_map[:n_active]] = _spectral_project(active_buf[:n_active], target, reference[0], scale, row.size)
+        final_out[active_map[:n_active]] = _spectral_project(active_buf[:n_active], target, reference[0], scale, n_samples)
         return _restore_scale(final_out, scale, "IAAFT surrogate")
     final_out[active_map[:n_active]] = active_buf[:n_active]
     return final_out

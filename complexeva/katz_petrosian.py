@@ -38,6 +38,21 @@ def _katz_core(values, start, n):
         length += numpy.hypot(1.0, value - previous)
         diameter = max(diameter, numpy.hypot(numpy.float64(j), value - first))
         previous = value
+    if not numpy.isfinite(length) or not numpy.isfinite(diameter):
+        # Rescale both coordinates by max(|x|) so diameter / length stays exact without overflowing at ~1e308.
+        scale = 0.0
+        for j in range(n):
+            scale = max(scale, abs(numpy.float64(values.flat[start + j])))
+        inv_scale = 1.0 / scale
+        first_s = first / scale
+        prev_s = first_s
+        length = 0.0
+        diameter = 0.0
+        for j in range(1, n):
+            cur_s = numpy.float64(values.flat[start + j]) / scale
+            length += numpy.hypot(inv_scale, cur_s - prev_s)
+            diameter = max(diameter, numpy.hypot(numpy.float64(j) * inv_scale, cur_s - first_s))
+            prev_s = cur_s
     log_steps = numpy.log10(n - 1)
     return log_steps / (log_steps + numpy.log10(diameter / length))
 

@@ -3,7 +3,7 @@ from numba import get_num_threads, njit, prange
 from numpy.typing import ArrayLike, NDArray
 
 from ._sampen_tree import _TREE_BATCH_BYTES, _TREE_MAX_ORDER, _TREE_MIN_TEMPLATES, _tree_match_counts, _tree_workspace_bytes
-from ._validation import as_signals, check_finite_real, check_positive_int, default_radius, float64_rows
+from ._validation import as_signals, check_finite_real, check_positive_int, default_radii, default_radius
 
 
 @njit(cache=True)
@@ -60,7 +60,7 @@ def _match_counts_rows(
 
 def _batch_tolerances(values: NDArray) -> NDArray[numpy.float64]:
     """Default r for every row, as in 1D."""
-    return numpy.fromiter((default_radius(row, 0.2) for row in float64_rows(values)), numpy.float64)
+    return default_radii(values, 0.2)
 
 
 def _entropy_from_counts(count_m: int, count_m1: int) -> float:

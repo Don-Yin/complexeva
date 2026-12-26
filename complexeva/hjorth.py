@@ -5,6 +5,7 @@ from numpy.typing import ArrayLike, NDArray
 from ._validation import MAX_SAFE_AMPLITUDE, MIN_SAFE_AMPLITUDE, as_signals, unit_stride_rows
 
 _MOMENT_BLOCK = 64  # Anchor short blocks to bound moment cancellation without per-sample divisions.
+_MAX_SAFE_SPAN = 7e307  # Guarantee any pairwise difference |values[i] - values[j]| <= 2 * span < DBL_MAX.
 
 
 @njit(cache=True, inline="always")
@@ -14,6 +15,13 @@ def _merge_moments(count, mean, square, block_count, anchor, block_sum, block_sq
     delta = anchor + block_sum / block_count - mean
     square += block_square - block_sum * block_sum / block_count + delta * delta * count * fraction
     return count + block_count, mean + delta * fraction, square
+
+
+@njit(cache=True, inline="always")
+def _scaled_diff(a, b, pre_scale, scale):
+    """Compute (a - b) / (pre_scale * scale) without overflow on +/-1e308 or 1/scale overflow on subnormals."""
+    diff = (a / pre_scale - b / pre_scale) if pre_scale != 1.0 else (a - b)
+    return diff if scale == 1.0 else diff / scale
 
 
 @njit(cache=True)
@@ -27,10 +35,21 @@ def _hjorth_row(values):
         max_abs = max(max_abs, diff)
     if max_abs == 0.0:
         return numpy.nan, numpy.nan
+    pre_scale = 1.0
+    if not numpy.isfinite(max_abs) or max_abs > _MAX_SAFE_SPAN:
+        pre_scale = 0.0
+        for i in range(n):
+            pre_scale = max(pre_scale, abs(values[i]))
+        max_abs = 0.0
+        origin_scaled = origin / pre_scale
+        for i in range(1, n):
+            diff = abs(values[i] / pre_scale - origin_scaled)
+            max_abs = max(max_abs, diff)
+        if max_abs == 0.0:
+            return numpy.nan, numpy.nan
     scale = max_abs if max_abs < MIN_SAFE_AMPLITUDE or max_abs > MAX_SAFE_AMPLITUDE else 1.0
-    inv_scale = 1.0 / scale
-    difference_origin = (values[1] - origin) * inv_scale
-    second_origin = ((values[2] - values[1]) * inv_scale) - difference_origin
+    difference_origin = _scaled_diff(values[1], origin, pre_scale, scale)
+    second_origin = _scaled_diff(values[2], values[1], pre_scale, scale) - difference_origin
     previous = 0.0
     previous_difference = 0.0
     count = count_difference = count_second = 0
@@ -38,13 +57,17 @@ def _hjorth_row(values):
     square = square_difference = square_second = 0.0
     for start in range(0, n, _MOMENT_BLOCK):
         stop = min(start + _MOMENT_BLOCK, n)
-        anchor = (values[start] - origin) * inv_scale
-        difference_anchor = difference_origin if start == 0 else (values[start] - values[start - 1]) * inv_scale
-        second_anchor = second_origin if start == 0 else difference_anchor - (values[start - 1] - values[start - 2]) * inv_scale
+        anchor = _scaled_diff(values[start], origin, pre_scale, scale)
+        difference_anchor = difference_origin if start == 0 else _scaled_diff(values[start], values[start - 1], pre_scale, scale)
+        second_anchor = (
+            second_origin
+            if start == 0
+            else difference_anchor - _scaled_diff(values[start - 1], values[start - 2], pre_scale, scale)
+        )
         block_sum = block_difference = block_second = 0.0
         block_square = block_square_difference = block_square_second = 0.0
         for i in range(start, stop):
-            value = (values[i] - origin) * inv_scale
+            value = _scaled_diff(values[i], origin, pre_scale, scale)
             centered = value - anchor
             block_sum += centered
             block_square += centered * centered

@@ -32,6 +32,14 @@ def _phase_shuffles(x: torch.Tensor, count: int, rng: numpy.random.Generator) ->
     # Center and unit-scale each non-constant row so FFTs neither lose DC precision on MPS nor overflow.
     origin = x[:, :1]
     shifted = x - origin
+    bad = ~shifted.isfinite().all(dim=-1, keepdim=True)
+    pre_scale = torch.ones_like(origin)
+    if bool(bad.any()):
+        largest = x.abs().amax(dim=-1, keepdim=True)
+        pre_scale = torch.where(bad & (largest > 0), largest, pre_scale)
+        scaled_x = x / pre_scale
+        shifted = torch.where(bad, scaled_x - scaled_x[:, :1], shifted)
+        origin = torch.where(bad, scaled_x[:, :1], origin)
     mean_offset = shifted.mean(dim=-1, keepdim=True)
     centered = shifted - mean_offset
     scale = centered.abs().amax(dim=-1, keepdim=True)
@@ -46,18 +54,23 @@ def _phase_shuffles(x: torch.Tensor, count: int, rng: numpy.random.Generator) ->
         rotation[..., -1] = 1
     copies = x.new_empty((rows, count, n))
     torch.fft.irfft(spectrum[:, None] * rotation, n=n, out=copies)
-    copies = copies * safe_scale[:, None, :] + (origin + mean_offset)[:, None, :]
+    copies = (copies * safe_scale[:, None, :] + (origin + mean_offset)[:, None, :]) * pre_scale[:, None, :]
     if bool(const.any()):
         copies[const] = x[const, None, :]
+    if not bool(copies.isfinite().all()):
+        raise ValueError(f"phase surrogate exceeds the {x.dtype} range in the units of x")
     return copies
 
 
-def _normalize_float64_rows(original: NDArray) -> tuple[NDArray[numpy.float64], NDArray[numpy.float64], NDArray[numpy.bool_]]:
-    """Center and unit-scale float64 rows before transfer so float32 MPS matches float64 CPU without DC or scale drift."""
+def _normalize_float64_rows_factored(
+    original: NDArray,
+) -> tuple[NDArray[numpy.float64], NDArray[numpy.float64], NDArray[numpy.float64], NDArray[numpy.bool_]]:
+    """Center and unit-scale float64 rows, keeping pre_scale and centered scale separate to prevent overflow/underflow."""
     n = original.shape[-1]
     n_rows = original.size // n
     unit = numpy.zeros((n_rows, n), dtype=numpy.float64)
-    scales = numpy.ones(n_rows, dtype=numpy.float64)
+    pre_scales = numpy.ones(n_rows, dtype=numpy.float64)
+    unit_scales = numpy.ones(n_rows, dtype=numpy.float64)
     const = numpy.zeros(n_rows, dtype=numpy.bool_)
     for i, row in enumerate(float64_rows(original)):
         if _is_constant(row):
@@ -73,7 +86,16 @@ def _normalize_float64_rows(original: NDArray) -> tuple[NDArray[numpy.float64], 
             const[i] = True
         else:
             unit[i] = centered / sc
-            scales[i] = sc * pre_scale
+            pre_scales[i] = pre_scale
+            unit_scales[i] = sc
+    return unit, pre_scales, unit_scales, const
+
+
+def _normalize_float64_rows(original: NDArray) -> tuple[NDArray[numpy.float64], NDArray[numpy.float64], NDArray[numpy.bool_]]:
+    """Center and unit-scale float64 rows before transfer so float32 MPS matches float64 CPU without DC or scale drift."""
+    unit, pre_scales, unit_scales, const = _normalize_float64_rows_factored(original)
+    with numpy.errstate(over="ignore", under="ignore"):
+        scales = unit_scales * pre_scales
     return unit, scales, const
 
 
@@ -122,14 +144,15 @@ def spectrum_shuffle_test(
     n_rows = len(observed)
     shuffled = numpy.empty((n_rows, n_shuffles), dtype=numpy.float64)
     if n_rows > 0:
-        unit_rows, scales, const_rows = _normalize_float64_rows(original)
+        unit_rows, pre_scales, unit_scales, const_rows = _normalize_float64_rows_factored(original)
         rows, _ = tensor_rows(unit_rows, target)
         chunk = max(1, _FFT_BYTES // (n_shuffles * n * 32))
+        tol_value = None if tolerance is None else float(tolerance)
         for start in range(0, n_rows, chunk):
             stop = min(n_rows, start + chunk)
             batch = rows[start:stop]
             copies = _phase_shuffles(batch, n_shuffles, rng).cpu().numpy().astype(numpy.float64, copy=False)
-            if tolerance is None:
+            if tol_value is None:
                 scores = numpy.asarray(sample_entropy(copies.reshape(-1, n), order, None)).reshape(stop - start, n_shuffles)
             else:
                 scores = numpy.empty((stop - start, n_shuffles), dtype=numpy.float64)
@@ -137,12 +160,16 @@ def spectrum_shuffle_test(
                     row_i = start + idx
                     if const_rows[row_i]:
                         scores[idx] = observed[row_i]
+                    elif tol_value == 0.0:
+                        scores[idx] = numpy.nan
                     else:
-                        with numpy.errstate(over="ignore"):
-                            tol_scaled = float(tolerance) / scales[row_i]
+                        with numpy.errstate(over="ignore", under="ignore"):
+                            tol_scaled = (tol_value / pre_scales[row_i]) / unit_scales[row_i]
                         if not numpy.isfinite(tol_scaled):
                             scores[idx] = 0.0
                         else:
+                            if tol_scaled == 0.0:
+                                tol_scaled = float(numpy.nextafter(0.0, numpy.inf))
                             scores[idx] = sample_entropy(copies[idx], order, tol_scaled)
             for idx in range(stop - start):
                 if const_rows[start + idx]:

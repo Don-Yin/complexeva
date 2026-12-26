@@ -8,8 +8,7 @@ from ._validation import (
     as_signals,
     check_finite_real,
     check_positive_int,
-    default_radius,
-    float64_rows,
+    default_radii,
     unit_stride_rows,
 )
 from .sample_entropy import _match_counts
@@ -75,12 +74,22 @@ def _multiscale_chunk(values, direct, scales, order, tolerances, modified, first
                 length = n - scale + 1 if modified else n // scale
                 for k in range(length):
                     start = k if modified else k * scale
-                    # Anchor at row[start] so summing large finite samples (~1e308) cannot overflow to inf.
+                    # Anchor at row[start] so summing large finite samples (~1e308) cannot overflow to inf;
+                    # fall back to magnitude-scaled averaging if opposite-sign differences still overflow.
                     anchor = row[start]
                     total = 0.0
                     for offset in range(1, scale):
                         total += row[start + offset] - anchor
-                    coarse[k] = anchor + total / scale
+                    mean_val = anchor + total / scale
+                    if not numpy.isfinite(mean_val):
+                        largest = abs(anchor)
+                        for offset in range(1, scale):
+                            largest = max(largest, abs(row[start + offset]))
+                        scaled_sum = 0.0
+                        for offset in range(scale):
+                            scaled_sum += row[start + offset] / largest
+                        mean_val = (scaled_sum / scale) * largest
+                    coarse[k] = mean_val
                 current = coarse[:length]
             if modified and scale > 1:
                 count_m, count_m1 = _modified_counts(current, order, scale, tolerances[i])
@@ -210,11 +219,12 @@ def multiscale_entropy(
     factors = _scales_array(scales, n, order)
     rows = int(numpy.prod(values.shape[:-1], dtype=numpy.intp))
     if r is None:
-        tolerances = numpy.fromiter(
-            (check_finite_real(default_radius(row, 0.15), "r", allow_zero=True) for row in float64_rows(values)), numpy.float64
-        )
+        tolerances = default_radii(values, 0.15)
+        invalid = tolerances[~numpy.isfinite(tolerances)]
+        if invalid.size:
+            check_finite_real(float(invalid[0]), "r", allow_zero=True)
     else:
-        tolerances = numpy.full(rows, check_finite_real(r, "r", allow_zero=True))
+        tolerances = numpy.full(rows, check_finite_real(r, "r", allow_zero=True), dtype=numpy.float64)
     if rows == 0:
         return numpy.empty(values.shape[:-1] + (len(factors),))
     direct = unit_stride_rows(values)

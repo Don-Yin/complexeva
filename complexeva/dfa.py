@@ -31,10 +31,26 @@ def _fluctuations(values: NDArray, scales: NDArray[numpy.int64], offset: int = 0
         for i in range(len(scales)):
             out[i] = 0.0
         return out
+    pre_scale = 1.0
+    if not numpy.isfinite(max_abs):
+        pre_scale = 0.0
+        for j in range(n):
+            pre_scale = max(pre_scale, abs(numpy.float64(values.flat[offset + j])))
+        origin /= pre_scale
+        max_abs = 0.0
+        for j in range(n):
+            diff = abs(numpy.float64(values.flat[offset + j]) / pre_scale - origin)
+            max_abs = max(max_abs, diff)
+        if max_abs == 0.0:
+            for i in range(len(scales)):
+                out[i] = 0.0
+            return out
     scale = max_abs if max_abs < MIN_SAFE_AMPLITUDE or max_abs > MAX_SAFE_AMPLITUDE else 1.0
     mean = 0.0
     for j in range(n):
-        mean += (numpy.float64(values.flat[offset + j]) - origin) / scale
+        sample = numpy.float64(values.flat[offset + j])
+        shifted_val = (sample / pre_scale - origin) if pre_scale != 1.0 else (sample - origin)
+        mean += shifted_val / scale
     mean /= n
     for i in range(len(scales)):
         size = scales[i]
@@ -47,7 +63,9 @@ def _fluctuations(values: NDArray, scales: NDArray[numpy.int64], offset: int = 0
         for k in range(count):
             start = offset + k * size
             before = profile
-            anchor = before + (((numpy.float64(values.flat[start]) - origin) / scale) - mean)
+            first_sample = numpy.float64(values.flat[start])
+            first_shifted = (first_sample / pre_scale - origin) if pre_scale != 1.0 else (first_sample - origin)
+            anchor = before + ((first_shifted / scale) - mean)
             level = 0.0
             cross = 0.0
             # Profile is an exact straight line on a window iff raw samples start+1..start+size-1 are equal;
@@ -58,7 +76,8 @@ def _fluctuations(values: NDArray, scales: NDArray[numpy.int64], offset: int = 0
                 sample = numpy.float64(values.flat[start + j])
                 if j >= 2 and sample != ref_val:
                     window_linear = False
-                profile += ((sample - origin) / scale) - mean
+                sample_shifted = (sample / pre_scale - origin) if pre_scale != 1.0 else (sample - origin)
+                profile += (sample_shifted / scale) - mean
                 shifted = profile - anchor
                 level += shifted
                 cross += (j - half) * shifted
@@ -76,7 +95,9 @@ def _fluctuations(values: NDArray, scales: NDArray[numpy.int64], offset: int = 0
             for first in range(0, size, _RUN):
                 run = 0.0
                 for j in range(first, min(first + _RUN, size)):
-                    replay += ((numpy.float64(values.flat[start + j]) - origin) / scale) - mean
+                    sample = numpy.float64(values.flat[start + j])
+                    sample_shifted = (sample / pre_scale - origin) if pre_scale != 1.0 else (sample - origin)
+                    replay += (sample_shifted / scale) - mean
                     residual = ((replay - centre) - slope_hi * (j - half)) - slope_lo * (j - half)
                     run += residual * residual
                 new_total = total + run

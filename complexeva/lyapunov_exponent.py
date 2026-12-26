@@ -119,20 +119,38 @@ def _divergence(Y: NDArray[numpy.float64], min_tsep: int, trajectory_len: int) -
         A step with no positive distances is represented by negative infinity.
     """
     n_traj = Y.shape[0] - trajectory_len + 1
+    m = Y.shape[1]
     neighbour = _nearest_neighbours(Y, min_tsep, n_traj)
     log_div = numpy.full(trajectory_len, -numpy.inf)
     for k in range(trajectory_len):
         total, count = 0.0, 0
         for i in range(n_traj):
-            if neighbour[i] < 0:
+            j = neighbour[i]
+            if j < 0:
                 continue
-            d = numpy.sqrt(numpy.sum((Y[i + k] - Y[neighbour[i] + k]) ** 2))
-            if d > 0:
-                total += numpy.log(d)
+            sq = 0.0
+            for dimension in range(m):
+                delta = Y[i + k, dimension] - Y[j + k, dimension]
+                sq += delta * delta
+            if sq > 0.0:
+                total += numpy.log(numpy.sqrt(sq))
                 count += 1
         if count > 0:
             log_div[k] = total / count
     return log_div
+
+
+def _safe_shifted_span(x: NDArray[numpy.float64]) -> tuple[NDArray[numpy.float64], float, bool]:
+    """Return (shifted, max_abs, prescaled) without overflowing x - x[0] on +/-1e308."""
+    with numpy.errstate(over="ignore"):
+        shifted = x - x[0]
+    largest = float(numpy.max(numpy.abs(shifted)))
+    if numpy.isfinite(largest):
+        return shifted, largest, False
+    mag = float(numpy.max(numpy.abs(x)))
+    scaled = x / mag
+    shifted = scaled - scaled[0]
+    return shifted, float(numpy.max(numpy.abs(shifted))), True
 
 
 def _mean_period(x: NDArray[numpy.float64]) -> int:
@@ -149,11 +167,10 @@ def _mean_period(x: NDArray[numpy.float64]) -> int:
     """
     if _is_constant(x):
         raise ValueError(f"min_tsep cannot be inferred from constant data with value {x[0]!r}; set min_tsep explicitly")
-    shifted = x - x[0]
-    largest = float(numpy.max(numpy.abs(shifted)))
+    shifted, largest, prescaled = _safe_shifted_span(x)
     if largest == 0.0:
         raise ValueError(f"min_tsep cannot be inferred from constant data with value {x[0]!r}; set min_tsep explicitly")
-    if largest < MIN_SAFE_AMPLITUDE or largest > MAX_SAFE_AMPLITUDE:
+    if prescaled or largest < MIN_SAFE_AMPLITUDE or largest > MAX_SAFE_AMPLITUDE:
         shifted = shifted / largest
     psd = numpy.abs(numpy.fft.rfft(shifted - shifted.mean())) ** 2
     freqs = numpy.fft.rfftfreq(len(x))
@@ -223,9 +240,8 @@ def lyapunov_exponent(
         )
     if _is_constant(x):
         return -numpy.inf
-    shifted = x - x[0]
-    largest = float(numpy.max(numpy.abs(shifted)))
-    orbit_x = shifted / largest if largest < _ORBIT_MIN_AMPLITUDE or largest > _ORBIT_MAX_AMPLITUDE else x
+    shifted, largest, prescaled = _safe_shifted_span(x)
+    orbit_x = shifted / largest if prescaled or largest < _ORBIT_MIN_AMPLITUDE or largest > _ORBIT_MAX_AMPLITUDE else x
     Y = numpy.stack([orbit_x[i * tau : i * tau + n_vectors] for i in range(m)], axis=1)
     log_div = _divergence(Y, min_tsep, trajectory_len)
     ks = numpy.arange(trajectory_len)[fit_offset:]

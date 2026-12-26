@@ -84,10 +84,13 @@ def _correlation_dimension_row(x, order, delay, radii):
         return numpy.nan
     n = len(embedded)
     correlation = counts[nonzero] / (n * (n - 1))
-    # Fit with shifted log1p coordinates and centred OLS so closely spaced radii stay well-conditioned.
+    # Fit with shifted log1p coordinates and centred OLS so closely spaced radii stay well-conditioned,
+    # falling back to plain log if radii span more than the float64 dynamic range (~1e308).
     fit_radii = row_radii[nonzero] if radii is None else radii[nonzero]
     smallest = fit_radii[0]
-    lx = numpy.log1p((fit_radii - smallest) / smallest)
+    with numpy.errstate(over="ignore"):
+        ratios = (fit_radii - smallest) / smallest
+    lx = numpy.log1p(ratios) if numpy.isfinite(ratios).all() else numpy.log(fit_radii)
     ly = numpy.log(correlation)
     dx = lx - lx.mean()
     denom = float(numpy.dot(dx, dx))

@@ -9,6 +9,7 @@ from numpy.typing import ArrayLike, NDArray
 # ordinary data keep their exact arithmetic.
 MIN_SAFE_AMPLITUDE = 1e-100
 MAX_SAFE_AMPLITUDE = 1e100
+_RADII_CHUNK_ELEMENTS = 1 << 18  # ~2 MiB float64 chunk keeps vectorized std cache-resident and memory-bounded.
 
 
 @njit(cache=True)
@@ -141,3 +142,54 @@ def default_radius(row: NDArray[numpy.float64], factor: float) -> float:
     if largest < MIN_SAFE_AMPLITUDE or largest > MAX_SAFE_AMPLITUDE:
         return float(factor * numpy.std(row / largest, ddof=0) * largest)
     return float(factor * numpy.std(row, ddof=0))
+
+
+def float64_row_chunks(values: NDArray, chunk_elements: int = _RADII_CHUNK_ELEMENTS):
+    """Yield (start, stop, block) contiguous float64 (rows, time) views/buffers in C row order."""
+    n = values.shape[-1]
+    rows = math.prod(values.shape[:-1])
+    if rows == 0 or n == 0:
+        return
+    chunk_rows = max(1, chunk_elements // n)
+    direct = unit_stride_rows(values)
+    if direct is not None:
+        for start in range(0, rows, chunk_rows):
+            stop = min(rows, start + chunk_rows)
+            yield start, stop, direct[start:stop]
+        return
+    if values.ndim == 2:
+        for start in range(0, rows, chunk_rows):
+            stop = min(rows, start + chunk_rows)
+            yield start, stop, numpy.ascontiguousarray(values[start:stop], dtype=numpy.float64)
+        return
+    row_iter = float64_rows(values)
+    buf = numpy.empty((min(rows, chunk_rows), n), dtype=numpy.float64)
+    for start in range(0, rows, chunk_rows):
+        stop = min(rows, start + chunk_rows)
+        count = stop - start
+        for i in range(count):
+            buf[i] = next(row_iter)
+        yield start, stop, buf[:count]
+
+
+def default_radii(values: NDArray, factor: float) -> NDArray[numpy.float64]:
+    """Vectorized chunked default_radius for every row of a batch, bitwise equal to 1D calls."""
+    n = values.shape[-1]
+    rows = math.prod(values.shape[:-1])
+    out = numpy.empty(rows, dtype=numpy.float64)
+    if rows == 0 or n == 0:
+        return out
+    for start, stop, block in float64_row_chunks(values):
+        low = block.min(axis=-1)
+        high = block.max(axis=-1)
+        const = low == high
+        largest = numpy.maximum(numpy.abs(low), numpy.abs(high))
+        extreme = (~const) & ((largest < MIN_SAFE_AMPLITUDE) | (largest > MAX_SAFE_AMPLITUDE))
+        with numpy.errstate(over="ignore", under="ignore", invalid="ignore"):
+            radii = factor * numpy.std(block, axis=-1, ddof=0)
+        radii[const] = 0.0
+        if extreme.any():
+            for idx in numpy.flatnonzero(extreme):
+                radii[idx] = default_radius(block[idx], factor)
+        out[start:stop] = radii
+    return out

@@ -1,11 +1,11 @@
 """Pincus approximate entropy with exact, self-inclusive Chebyshev counts."""
 
 import numpy
-from numba import njit
+from numba import get_num_threads, njit, prange
 from numpy.typing import ArrayLike, NDArray
 
-from ._sampen_tree import _TREE_MAX_ORDER, _TREE_MIN_TEMPLATES, _build
-from ._validation import as_signals, check_finite_real, check_positive_int, default_radius, float64_rows, unit_stride_rows
+from ._sampen_tree import _TREE_BATCH_BYTES, _TREE_MAX_ORDER, _TREE_MIN_TEMPLATES, _build, _tree_workspace_bytes
+from ._validation import as_signals, check_finite_real, check_positive_int, default_radii, default_radius, unit_stride_rows
 
 
 @njit(cache=True)
@@ -137,9 +137,28 @@ def _entropy_rows(values, direct, order, radii):
     return out
 
 
+@njit(cache=True, parallel=True)
+def _entropy_rows_parallel(values, direct, order, radii, chunks):
+    """ApEn for every batch row, chunks in parallel."""
+    n = values.shape[-1]
+    rows = len(radii)
+    out = numpy.empty(rows)
+    buffers = numpy.empty((chunks if direct is None else 0, n))
+    for chunk in prange(chunks):
+        for i in range(rows * chunk // chunks, rows * (chunk + 1) // chunks):
+            if direct is None:
+                row = buffers[chunk]
+                for j in range(n):
+                    row[j] = values.flat[i * n + j]
+            else:
+                row = direct[i]
+            out[i] = _entropy(row, order, radii[i])
+    return out
+
+
 def _batch_radii(values: NDArray) -> NDArray[numpy.float64]:
     """Default r for every row, as in 1D."""
-    return numpy.fromiter((default_radius(row, 0.2) for row in float64_rows(values)), numpy.float64)
+    return default_radii(values, 0.2)
 
 
 def approximate_entropy(
@@ -177,8 +196,9 @@ def approximate_entropy(
         follow the usual Richman and Moorman (2000) / antropy convention. Short or
         high-order inputs use a diagonal scan; long inputs with order <= 4 use exact
         dual-tree neighbourhood counting. Both have quadratic worst-case time and
-        O(N) auxiliary memory. Batch execution is serial and reuses one signal's
-        workspace, plus O(number of signals) output and tolerance arrays.
+        O(N) auxiliary memory per active worker. Batch rows run in parallel over
+        signals, bounded by NUMBA_NUM_THREADS and sample_entropy's 12 MiB concurrent
+        tree workspace budget (at least one worker); small batches run serially.
     """
     values = as_signals(x)
     order = check_positive_int(order, "order")
@@ -190,8 +210,20 @@ def approximate_entropy(
     if values.ndim == 1:
         radius = check_finite_real(default_radius(values, 0.2) if r is None else r, "r", allow_zero=True)
         return float(_entropy(values, order, radius))
-    radii = _batch_radii(values) if r is None else numpy.full(values.size // n, r)
-    for radius in radii:
-        if not numpy.isfinite(radius):
-            check_finite_real(radius, "r", allow_zero=True)
-    return _entropy_rows(values, unit_stride_rows(values), order, radii).reshape(values.shape[:-1])
+    rows = values.size // n
+    radii = _batch_radii(values) if r is None else numpy.full(rows, r, dtype=numpy.float64)
+    invalid = radii[~numpy.isfinite(radii)]
+    if invalid.size:
+        check_finite_real(float(invalid[0]), "r", allow_zero=True)
+    direct = unit_stride_rows(values)
+    chunks = min(rows, get_num_threads()) if rows > 1 and rows * n >= 4096 else 1
+    if chunks > 1:
+        templates = n - order
+        if templates >= _TREE_MIN_TEMPLATES and templates < 2147483647 and order <= _TREE_MAX_ORDER:
+            workspace = _tree_workspace_bytes(templates + 1, order + 1) + (8 * n if direct is None else 0)
+            chunks = min(chunks, max(1, _TREE_BATCH_BYTES // workspace))
+    if chunks > 1:
+        out = _entropy_rows_parallel(values, direct, order, radii, chunks)
+    else:
+        out = _entropy_rows(values, direct, order, radii)
+    return out.reshape(values.shape[:-1])

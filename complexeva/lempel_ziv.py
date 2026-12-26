@@ -3,10 +3,11 @@ from numba import get_num_threads, njit, prange
 from numpy.typing import ArrayLike, NDArray
 
 from ._hilbert import hilbert_envelope
-from ._validation import as_signals, float64_rows
+from ._validation import as_signals, float64_row_chunks, unit_stride_rows
 
 _DIRECT_COUNT_LIMIT = 512
 _WIDE_PREFIX_LIMIT = 8192
+_MEDIAN_SCRATCH_BYTES = 16 * 1024 * 1024
 
 
 @njit(cache=True, inline="always")
@@ -121,12 +122,24 @@ def _count_components(binary_array: NDArray[numpy.bool_]) -> int:
 
 def _safe_mean(row: NDArray[numpy.float64]) -> float:
     """Mean of row without overflowing on large finite amplitudes (~1e308)."""
-    with numpy.errstate(over="ignore"):
+    with numpy.errstate(over="ignore", invalid="ignore"):
         value = float(numpy.mean(row))
     if numpy.isfinite(value):
         return value
-    anchor = float(row[0])
-    return anchor + float(numpy.mean(row - anchor))
+    scale = float(numpy.max(numpy.abs(row)))
+    return float(numpy.mean(row / scale) * scale)
+
+
+def _batch_means(values: NDArray, out: NDArray[numpy.float64]) -> None:
+    """Vectorized chunked row means, bitwise equal to 1D _safe_mean."""
+    for start, stop, block in float64_row_chunks(values):
+        with numpy.errstate(over="ignore", invalid="ignore"):
+            means = numpy.mean(block, axis=-1)
+        bad = ~numpy.isfinite(means)
+        if bad.any():
+            for idx in numpy.flatnonzero(bad):
+                means[idx] = _safe_mean(block[idx])
+        out[start:stop] = means
 
 
 def _safe_median(row: NDArray[numpy.float64]) -> float:
@@ -156,7 +169,7 @@ def _binarize(vector: NDArray[numpy.float64], method: str) -> NDArray[numpy.bool
     if vector.size == 0 and method in ("diff", "mean", "median"):
         return numpy.empty(0, dtype=numpy.bool_)
     if method == "diff":
-        bits = numpy.diff(vector) > 0
+        bits = vector[1:] > vector[:-1]
     elif method == "mean":
         bits = vector > _safe_mean(vector)
     elif method == "median":
@@ -192,11 +205,8 @@ def _lz_rows(values, thresholds, method, chunks):
 
 
 @njit(cache=True)
-def _row_median(values, offset, n):
-    """Exact median of one row."""
-    row = numpy.empty(n, dtype=numpy.float64)
-    for j in range(n):
-        row[j] = values.flat[offset + j]
+def _select_median(row, n):
+    """Exact overflow-safe median of a mutable 1D float64 buffer, bitwise identical to numpy.median."""
     low, high, middle = 0, n - 1, n // 2
     while low < high:
         pivot = row[(low + high) // 2]
@@ -222,15 +232,66 @@ def _row_median(values, offset, n):
     lower = row[0]
     for j in range(1, middle):
         lower = max(lower, row[j])
-    return lower + (upper - lower) / 2
+    # Exact IEEE-754 midpoint: matches (lower + upper) / 2 whenever finite, and never overflows on +/-1e308.
+    total = lower + upper
+    if numpy.isfinite(total):
+        return total * 0.5
+    return lower * 0.5 + upper * 0.5
 
 
 @njit(cache=True)
-def _median_thresholds(values, out):
-    """Each row's exact median, into out."""
+def _row_median(values, offset, n):
+    """Exact median of one row."""
+    row = numpy.empty(n, dtype=numpy.float64)
+    for j in range(n):
+        row[j] = values.flat[offset + j]
+    return _select_median(row, n)
+
+
+@njit(cache=True)
+def _median_thresholds_chunk(values, direct, out, buf, begin, end):
+    """Exact medians for rows begin to end into out, reusing buf."""
     n = values.shape[-1]
-    for row in range(len(out)):
-        out[row] = _row_median(values, row * n, n)
+    for row in range(begin, end):
+        if direct is None:
+            offset = row * n
+            for j in range(n):
+                buf[j] = values.flat[offset + j]
+        else:
+            src = direct[row]
+            for j in range(n):
+                buf[j] = src[j]
+        out[row] = _select_median(buf, n)
+
+
+@njit(cache=True)
+def _median_thresholds_serial(values, direct, out):
+    """Each row's exact median into out, reusing one scratch buffer."""
+    buf = numpy.empty(values.shape[-1], dtype=numpy.float64)
+    _median_thresholds_chunk(values, direct, out, buf, 0, len(out))
+
+
+@njit(cache=True, parallel=True)
+def _median_thresholds_parallel(values, direct, out, chunks):
+    """Each row's exact median into out, chunks in parallel with one scratch buffer per worker."""
+    rows = len(out)
+    buffers = numpy.empty((chunks, values.shape[-1]), dtype=numpy.float64)
+    for chunk in prange(chunks):
+        _median_thresholds_chunk(values, direct, out, buffers[chunk], rows * chunk // chunks, rows * (chunk + 1) // chunks)
+
+
+def _median_thresholds(values: NDArray, out: NDArray[numpy.float64]) -> None:
+    """Each row's exact median, into out."""
+    rows = len(out)
+    n = values.shape[-1]
+    if rows == 0 or n == 0:
+        return
+    direct = unit_stride_rows(values)
+    chunks = min(rows, get_num_threads(), max(1, _MEDIAN_SCRATCH_BYTES // (8 * n))) if rows > 1 and rows * n >= 4096 else 1
+    if chunks > 1:
+        _median_thresholds_parallel(values, direct, out, chunks)
+    else:
+        _median_thresholds_serial(values, direct, out)
 
 
 def _batch_lz(values: NDArray, method: str, normalize: bool) -> NDArray[numpy.int64] | NDArray[numpy.float64]:
@@ -243,9 +304,7 @@ def _batch_lz(values: NDArray, method: str, normalize: bool) -> NDArray[numpy.in
     if method == "median" and n:
         _median_thresholds(values, thresholds)
     elif method == "mean" and n:
-        # Keep NumPy's pairwise summation order on ordinary inputs; fall back to anchored mean on overflow.
-        for i, row in enumerate(float64_rows(values)):
-            thresholds[i] = _safe_mean(row)
+        _batch_means(values, thresholds)
     else:
         thresholds.fill(0)
     # Links, packed symbols, prefix table, and small array headers fit within one
@@ -329,5 +388,5 @@ def lempel_ziv_hilbert(x: ArrayLike, method: str = "median", normalize: bool = F
         ValueError: If x is empty or not a finite, real, one-dimensional signal, or the
             binarization method is unknown.
     """
-    result = lempel_ziv(hilbert_envelope(x, "x"), method=method, normalize=normalize)
+    result = lempel_ziv(hilbert_envelope(x, "x", allow_unit_scale=True), method=method, normalize=normalize)
     return float(result) if normalize else int(result)
